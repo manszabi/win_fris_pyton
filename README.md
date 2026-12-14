@@ -21,7 +21,7 @@ frekvenciajat jatekok inditasakor es leallitasakor.
 
 ## Telepites
 
-Eloszor telepitsd a **Python 3.10+** verziojat:
+Eloszor telepitsd a **Python 3.11+** verziojat:
 https://www.python.org/downloads/ — telepiteskor jelold be az
 **"Add Python to PATH"** opciot.
 

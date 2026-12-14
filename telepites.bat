@@ -24,15 +24,15 @@ REM --- 1. Python megkeresese --------------------------------------------
 REM A "py" launcher az elsodleges: a puszta "python" a Microsoft Store
 REM helyorzoje lehet, ami megnyitja a Store-t es nem csinal semmit.
 set "PY="
-py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+py -3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if not errorlevel 1 set "PY=py -3"
 if defined PY goto python_ok
 
-python -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+python -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if not errorlevel 1 set "PY=python"
 if defined PY goto python_ok
 
-echo HIBA: nem talalhato Python 3.10 vagy ujabb.
+echo HIBA: nem talalhato Python 3.11 vagy ujabb.
 echo.
 echo Toltsd le innen: https://www.python.org/downloads/
 echo Telepiteskor jelold be az "Add Python to PATH" opciot.
@@ -49,7 +49,7 @@ if not exist "%VPY%" goto venv_create
 
 REM A meglevo venv is lehet hasznalhatatlan (pl. ha a rendszer Pythonjat
 REM azota eltavolitottad vagy frissitetted) -- ilyenkor ujraepitjuk.
-"%VPY%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>&1
+"%VPY%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>&1
 if not errorlevel 1 goto venv_ok
 echo [2/4] A meglevo virtualis kornyezet hasznalhatatlan, ujraepites...
 if exist "%VENV%\Scripts" rmdir /s /q "%VENV%"
