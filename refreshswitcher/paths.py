@@ -10,8 +10,6 @@ APP_NAME = "RefreshSwitcher"
 
 CONFIG_FILENAME = "config.json"
 LOG_FILENAME = "refreshswitcher.log"
-#: A 2.0 elotti verziok ide logoltak; a migracios uzenethez kell.
-LEGACY_LOG_FILENAME = "service.log"
 
 
 def app_dir() -> Path:

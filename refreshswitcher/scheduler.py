@@ -153,26 +153,37 @@ def query() -> CommandResult:
     return _run(["schtasks", "/query", "/tn", TASK_NAME, "/v", "/fo", "list"])
 
 
-def is_installed() -> bool:
-    return query().ok
-
-
 def _stop_powershell_script() -> str:
     """A futo peldanyokat leallito PowerShell script.
 
     ``Win32_Process`` (CIM) hasznalata, mert a ``Get-Process`` altal visszaadott
     ``System.Diagnostics.Process`` objektumnak nincs ``CommandLine`` mezoje --
     ez volt a regi ``stop`` parancs nema (csendes) hibaja.
+
+    Nem csak a sajat folyamatot, hanem az **osszes oset** is kihagyjuk. A venv
+    ``Scripts\\python.exe``-je ugyanis csak egy atiranyito, ami gyerek-
+    folyamatkent inditja a valodi interpretert, ugyanazzal a parancssorral --
+    a szulo tehat ugyanugy "refreshswitcher" folyamatnak latszik. Ha azt
+    leloennenk, a job object miatt a sajat folyamatunk is vele halna: a
+    ``remove`` igy a feladat torlese elott szakadna meg.
     """
     own_pid = os.getpid()
     return (
         "$ErrorActionPreference = 'SilentlyContinue';"
-        "$targets = Get-CimInstance Win32_Process | Where-Object {"
+        "$all = @(Get-CimInstance Win32_Process);"
+        "$skip = @{};"
+        f"$cursor = [int]{own_pid};"
+        "while ($cursor -and -not $skip.ContainsKey($cursor)) {"
+        "  $skip[$cursor] = $true;"
+        "  $parent = $all | Where-Object { [int]$_.ProcessId -eq $cursor } | Select-Object -First 1;"
+        "  $cursor = if ($parent) { [int]$parent.ParentProcessId } else { 0 }"
+        "};"
+        "$targets = @($all | Where-Object {"
         "  ($_.Name -eq 'RefreshSwitcher.exe') -or"
         "  ($_.Name -in @('python.exe','pythonw.exe') -and"
         "   $_.CommandLine -match '(tray\\.py|refreshswitcher)')"
-        f"}} | Where-Object {{ $_.ProcessId -ne {own_pid} }};"
-        "if ($targets) {"
+        "} | Where-Object { -not $skip.ContainsKey([int]$_.ProcessId) });"
+        "if ($targets.Count -gt 0) {"
         "  $targets | ForEach-Object { Stop-Process -Id $_.ProcessId -Force };"
         "  Write-Output ('Leallitva: ' + $targets.Count + ' folyamat.')"
         "} else { Write-Output 'Nem futott peldany.' }"

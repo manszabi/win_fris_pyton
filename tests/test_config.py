@@ -47,6 +47,9 @@ def test_monitor_can_be_a_device_name():
         {"games": {"a.exe": 0}},
         {"games": {"a.exe": "240"}},
         {"log_level": "LOUD"},
+        # A "false" szoveg Pythonban igaz lenne -- pont a forditottja a szandeknak.
+        {"enforce_default": "false"},
+        {"restore_on_exit": 0},
     ],
 )
 def test_invalid_values_are_rejected(raw):
@@ -111,6 +114,26 @@ class TestConfigWatcher:
         recovered = watcher.reload_if_changed()
         assert recovered is not None
         assert recovered.default_refresh_rate == 165
+
+    def test_reverting_a_broken_edit_clears_the_error(self, tmp_path, caplog):
+        """Visszavonas az utolso jo tartalomra: a hiba megszunik, es ujra jelentheto."""
+        original = {"default_refresh_rate": 120}
+        path = write(tmp_path / "config.json", original)
+        watcher = ConfigWatcher(path)
+        good = watcher.reload_if_changed()
+
+        with caplog.at_level("WARNING", logger="refreshswitcher.config"):
+            path.write_text("{ ez nem json", encoding="utf-8")
+            watcher.reload_if_changed()
+            write(path, original)
+            assert watcher.reload_if_changed() is good
+            assert any("ujra ervenyes" in r.message for r in caplog.records)
+
+            # Ugyanaz az elgepeles masodszor is a naploba kerul.
+            caplog.clear()
+            path.write_text("{ ez nem json", encoding="utf-8")
+            watcher.reload_if_changed()
+            assert any("Konfiguracios hiba" in r.message for r in caplog.records)
 
     def test_detects_a_same_size_edit_with_an_unchanged_timestamp(self, tmp_path):
         """A valos hiba: ``500`` -> ``240`` azonos hosszu, es az mtime is elakadhat.

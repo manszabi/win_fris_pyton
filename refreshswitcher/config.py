@@ -102,6 +102,14 @@ def _as_int(value: Any, key: str) -> int:
     return int(value)
 
 
+def _as_bool(value: Any, key: str) -> bool:
+    # Szigoru: a ``"false"`` szoveg Pythonban igaz lenne, ami pont a forditottja
+    # annak, amit a felhasznalo akart.
+    if not isinstance(value, bool):
+        raise ConfigError(f"A '{key}' erteke true vagy false lehet, kapott: {value!r}")
+    return value
+
+
 def _validate_rate(value: Any, key: str) -> int:
     rate = _as_int(value, key)
     if not MIN_REFRESH_RATE <= rate <= MAX_REFRESH_RATE:
@@ -194,8 +202,8 @@ class Config:
             default_refresh_rate=default_rate,
             check_interval=interval,
             games=MappingProxyType(games),
-            restore_on_exit=bool(raw.get("restore_on_exit", True)),
-            enforce_default=bool(raw.get("enforce_default", True)),
+            restore_on_exit=_as_bool(raw.get("restore_on_exit", True), "restore_on_exit"),
+            enforce_default=_as_bool(raw.get("enforce_default", True), "enforce_default"),
             log_level=log_level,
         )
 
@@ -203,14 +211,21 @@ class Config:
     def load(cls, path: Path) -> Config:
         """Beolvassa es validalja a megadott JSON fajlt."""
         try:
-            text = path.read_text(encoding="utf-8-sig")
+            data = path.read_bytes()
         except FileNotFoundError as exc:
             raise ConfigError(f"A konfiguracios fajl nem talalhato: {path}") from exc
         except OSError as exc:
             raise ConfigError(f"A konfiguracios fajl nem olvashato ({path}): {exc}") from exc
+        return cls.parse(data, path)
 
+    @classmethod
+    def parse(cls, data: bytes, path: Path) -> Config:
+        """Mar beolvasott fajltartalom validalasa (``path`` csak a hibauzenethez kell)."""
         try:
-            raw = json.loads(text)
+            # utf-8-sig: a Jegyzettomb BOM-mal menti az UTF-8 fajlokat.
+            raw = json.loads(data.decode("utf-8-sig"))
+        except UnicodeDecodeError as exc:
+            raise ConfigError(f"A(z) {path} fajl nem UTF-8 kodolasu: {exc}") from exc
         except json.JSONDecodeError as exc:
             raise ConfigError(
                 f"Ervenytelen JSON a(z) {path} fajlban a(z) {exc.lineno}. sor {exc.colno}. "
@@ -267,10 +282,16 @@ class ConfigWatcher:
         """Ujratolt, ha a fajl valtozott. Mindig az aktualis (vagy utolso jo) configot adja."""
         raw = self._read_bytes()
         if raw is not None and raw == self._raw and self._current is not None:
+            if self._last_error is not None:
+                # Hibas szerkesztes utan visszaallt az utolso jo tartalom.
+                logger.warning("A konfiguracio ujra ervenyes: %s", self._path)
+                self._last_error = None
             return self._current
 
         try:
-            config = Config.load(self._path)
+            # Pontosan azt a tartalmat validaljuk, amit eltarolunk: egy kozben
+            # tortent irasnal a ket olvasas mas-mas tartalmat latna.
+            config = Config.load(self._path) if raw is None else Config.parse(raw, self._path)
         except ConfigError as exc:
             message = str(exc)
             # Ugyanazt a hibat csak egyszer logoljuk, kulonben masodpercenkent spammelne.

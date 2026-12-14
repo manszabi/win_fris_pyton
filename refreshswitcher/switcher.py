@@ -21,6 +21,9 @@ Tervezesi dontesek a regi ``monitor_loop``-hoz kepest:
   kijelzot, ilyenkor a nevre allitott kivalasztas nem talalna semmit. A
   korabban azonositott eszkozt ezert megjegyezzuk, es addig hasznaljuk, amig
   csatlakozik.
+* **Kezi frekvencia tisztelete**: ``enforce_default: false`` eseten jatek
+  nelkul nem nyulunk a kijelzohoz, de amit egy jatek miatt *mi* allitottunk at,
+  azt a jatek bezarasakor visszaallitjuk a jatek elotti ertekre.
 * **Ebresztes**: alvas/hibernalas utan (es kijelzovaltaskor) a tray kivulrol
   ``wake()``-el jelez, igy a kovetkezo ellenorzes azonnal lefut, es a
   hibaritkitas is nullazodik -- nem kell akar egy percet varni arra, hogy a
@@ -93,6 +96,8 @@ class RefreshSwitcher:
         self,
         watcher: ConfigWatcher,
         listener: StateListener | Callable[[SwitcherState], None] | None = None,
+        *,
+        follow_log_level: bool = True,
     ) -> None:
         self._watcher = watcher
         self._listener = listener
@@ -119,6 +124,13 @@ class RefreshSwitcher:
         self._pinned: tuple[str, str] | None = None
         #: Igaz, ha epp a rogzitett eszkozre esunk vissza (csak egyszer naplozzuk).
         self._pinned_fallback = False
+        #: ``enforce_default: false`` eseten: a jatek elotti (kezzel allitott)
+        #: frekvencia, amire a jatek bezarasa utan visszaterunk.
+        self._pre_game_rate: int | None = None
+        #: A legutobb alkalmazott naploszint (a config menet kozben valtozhat).
+        self._applied_log_level: str | None = None
+        #: ``False`` eseten a naploszintet kivulrol rogzitettek (pl. ``--verbose``).
+        self._follow_log_level = follow_log_level
 
     # -- vezerles ----------------------------------------------------------
 
@@ -186,6 +198,7 @@ class RefreshSwitcher:
             # Meg soha nem sikerult ervenyes configot betolteni.
             return self._handle_failure(None, f"Ervenytelen vagy hianyzo config: {self._watcher.path}")
 
+        self._apply_log_level(config)
         try:
             return self._apply_config(config)
         except DisplayError as exc:
@@ -193,6 +206,15 @@ class RefreshSwitcher:
         except Exception as exc:
             logger.exception("Varatlan hiba a figyelociklusban.")
             return self._handle_failure(config, str(exc))
+
+    def _apply_log_level(self, config: Config) -> None:
+        """A config ``log_level`` beallitasa ujrainditas nelkul is ervenyesul."""
+        if not self._follow_log_level or config.log_level == self._applied_log_level:
+            return
+        if self._applied_log_level is not None:
+            logger.warning("Naploszint: %s -> %s", self._applied_log_level, config.log_level)
+        self._applied_log_level = config.log_level
+        logging.getLogger(__name__.split(".", 1)[0]).setLevel(config.log_level)
 
     def _apply_resync(self) -> None:
         """Ebredes utani ujrakezdes: minden korabbi megfigyeles elavult.
@@ -222,11 +244,11 @@ class RefreshSwitcher:
 
         self._check_monitor_identity(monitor, config)
 
-        game = find_active_game(config.games)
-        desired = game.refresh_rate if game else config.default_refresh_rate
-
         mode = current_mode(monitor.device_name)
         self._invalidate_if_changed(mode.width, mode.height)
+
+        game = find_active_game(config.games)
+        desired = self._desired_rate(config, mode, game)
 
         changed, warning = self._ensure_rate(config, monitor, mode, desired, game)
         if changed:
@@ -246,6 +268,25 @@ class RefreshSwitcher:
             )
         )
         return config.check_interval
+
+    def _desired_rate(self, config: Config, mode: DisplayMode, game: GameMatch | None) -> int:
+        """A kivant frekvencia ebben a korben.
+
+        ``enforce_default: false`` eseten jatek nelkul a kezzel allitott
+        frekvencia a kivant -- kiveve, ha egy jatek miatt mi allitottuk at:
+        akkor a jatek bezarasa utan a jatek elotti ertekre terunk vissza.
+        """
+        if config.enforce_default:
+            self._pre_game_rate = None
+            return game.refresh_rate if game else config.default_refresh_rate
+        if game is not None:
+            if self._pre_game_rate is None:
+                self._pre_game_rate = mode.frequency
+            return game.refresh_rate
+        desired = self._pre_game_rate if self._pre_game_rate is not None else mode.frequency
+        # Egyszer probalkozunk; ha nem sikerul, nem ostromoljuk a drivert.
+        self._pre_game_rate = None
+        return desired
 
     def _ensure_rate(
         self,
@@ -269,11 +310,6 @@ class RefreshSwitcher:
             # Mar probaltuk, es nem ment: ne hivogassuk feleslegesen a drivert.
             return False, known
 
-        if game is None and not config.enforce_default:
-            # A felhasznalo kikapcsolta az alapertelmezett kenyszeriteset:
-            # jatek nelkul nem nyulunk a kezzel allitott frekvenciahoz.
-            return False, None
-
         supported = self._rate_cache.get(monitor.device_name, mode)
         if supported and desired not in supported:
             message = (
@@ -292,8 +328,10 @@ class RefreshSwitcher:
                 desired,
                 monitor.friendly_name,
             )
-        else:
+        elif config.enforce_default:
             logger.warning("Visszaallas alapertelmezettre: %d Hz (%s)", desired, monitor.friendly_name)
+        else:
+            logger.warning("Visszaallas a jatek elotti %d Hz-re (%s)", desired, monitor.friendly_name)
 
         if set_refresh_rate(monitor.device_name, desired):
             self._touched_device = monitor.device_name
@@ -381,6 +419,7 @@ class RefreshSwitcher:
             self._rate_cache.clear()
             if previous[0] != identity[0]:
                 self._touched_device = None
+                self._pre_game_rate = None
         self._monitor_identity = identity
 
     def _invalidate_if_changed(self, width: int, height: int) -> None:
@@ -421,17 +460,11 @@ class RefreshSwitcher:
         if config is None or not config.restore_on_exit:
             return
         device_name = self._touched_device
-        default_rate = config.default_refresh_rate
+        # Kezi modban (enforce_default: false) a jatek elotti ertek a "default".
+        target = self._pre_game_rate if self._pre_game_rate is not None else config.default_refresh_rate
         try:
-            if current_mode(device_name).frequency != default_rate:
-                logger.warning("Kilepes -> visszaallas %d Hz-re", default_rate)
-                set_refresh_rate(device_name, default_rate)
+            if current_mode(device_name).frequency != target:
+                logger.warning("Kilepes -> visszaallas %d Hz-re", target)
+                set_refresh_rate(device_name, target)
         except Exception:
             logger.exception("Nem sikerult visszaallitani az alapertelmezett frekvenciat.")
-
-
-def run_forever(watcher: ConfigWatcher, listener: StateListener | None = None) -> RefreshSwitcher:
-    """Kenyelmi fuggveny: letrehoz es elindit egy switchert az aktualis szalon."""
-    switcher = RefreshSwitcher(watcher, listener)
-    switcher.run()
-    return switcher

@@ -55,7 +55,16 @@ def test_stop_uses_cim_not_get_process():
 def test_stop_never_kills_its_own_process():
     import os
 
-    assert f"$_.ProcessId -ne {os.getpid()}" in scheduler._stop_powershell_script()
+    script = scheduler._stop_powershell_script()
+    # A sajat pid az osok bejarasanak kiindulopontja, es a kihagyasi lista szuri.
+    assert f"$cursor = [int]{os.getpid()};" in script
+    assert "-not $skip.ContainsKey([int]$_.ProcessId)" in script
+
+
+def test_stop_never_kills_its_ancestors():
+    """A venv python.exe atiranyito szuloje ugyanazzal a parancssorral fut."""
+    script = scheduler._stop_powershell_script()
+    assert "ParentProcessId" in script
 
 
 def test_launch_target_uses_pythonw_when_available(monkeypatch, tmp_path):
