@@ -493,3 +493,68 @@ def test_renamed_monitor_is_not_reported_as_a_different_display(make_switcher, d
     with caplog.at_level("WARNING", logger="refreshswitcher.switcher"):
         switcher._tick()
     assert not [r for r in caplog.records if "megvaltozott" in r.message]
+
+
+def test_enforce_default_false_restores_the_pre_game_rate_after_the_game(make_switcher, displays, processes):
+    """Amit egy jatek miatt mi allitottunk at, azt a jatek utan vissza kell adni."""
+    displays[0].frequency = 60
+    switcher, states = make_switcher(enforce_default=False)
+    switcher._tick()
+
+    processes.append((1, "a.exe", 100.0))
+    switcher._tick()
+    assert displays[0].frequency == 240
+
+    processes.clear()
+    switcher._tick()
+    assert displays[0].frequency == 60, "a jatek elotti, kezzel allitott ertekre kell visszaterni"
+    assert states[-1].warning is None
+
+    # Ezutan ismet kezi mod: a felhasznalo valtoztatasat nem irjuk felul.
+    displays[0].frequency = 120
+    switcher._tick()
+    assert displays[0].frequency == 120
+
+
+def test_enforce_default_false_restores_the_pre_game_rate_on_exit(make_switcher, displays, processes):
+    displays[0].frequency = 60
+    switcher, _ = make_switcher(enforce_default=False)
+    processes.append((1, "a.exe", 100.0))
+    switcher._tick()
+    assert displays[0].frequency == 240
+
+    switcher._restore_on_exit()
+    assert displays[0].frequency == 60, "kilepeskor is a jatek elotti ertek a cel"
+
+
+def test_log_level_follows_the_config_at_runtime(make_switcher, config_file):
+    import logging
+
+    root = logging.getLogger("refreshswitcher")
+    previous = root.level
+    try:
+        switcher, _ = make_switcher(log_level="DEBUG")
+        switcher._tick()
+        assert root.level == logging.DEBUG
+
+        config_file(log_level="ERROR")
+        switcher._tick()
+        assert root.level == logging.ERROR
+    finally:
+        root.setLevel(previous)
+
+
+def test_log_level_is_left_alone_when_pinned(make_switcher, win32, config_file):
+    import logging
+
+    import refreshswitcher.switcher as switcher_module
+
+    root = logging.getLogger("refreshswitcher")
+    previous = root.level
+    try:
+        root.setLevel(logging.DEBUG)
+        watcher = ConfigWatcher(config_file(log_level="ERROR"))
+        switcher_module.RefreshSwitcher(watcher, follow_log_level=False)._tick()
+        assert root.level == logging.DEBUG, "--verbose eseten a config nem irhatja felul"
+    finally:
+        root.setLevel(previous)

@@ -135,7 +135,3 @@ def install_exception_hooks() -> None:
 def current_log_file() -> Path | None:
     """A tenylegesen hasznalt log fajl, vagy ``None``, ha egyik sem nyithato meg."""
     return _log_file
-
-
-def get_logger(name: str = _ROOT_LOGGER_NAME) -> logging.Logger:
-    return logging.getLogger(name)

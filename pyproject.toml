@@ -1,14 +1,16 @@
 [build-system]
-requires = ["setuptools>=68"]
+# 77+: PEP 639 SPDX licenc-kifejezes (license = "MIT").
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "refreshswitcher"
-version = "2.0.0"
+# Egyetlen forras: refreshswitcher/__init__.py (__version__).
+dynamic = ["version"]
 description = "Automatikus kijelzo-frissitesifrekvencia valtas jatekokhoz Windows 11-en"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "ManSzabi" }]
 keywords = ["windows", "display", "refresh-rate", "gaming", "tray"]
 classifiers = [
@@ -18,6 +20,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Utilities",
 ]
 dependencies = [
@@ -39,6 +42,9 @@ refreshswitcher-tray = "refreshswitcher.cli:main"
 
 [tool.setuptools]
 packages = ["refreshswitcher"]
+
+[tool.setuptools.dynamic]
+version = { attr = "refreshswitcher.__version__" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

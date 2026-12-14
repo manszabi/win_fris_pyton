@@ -117,8 +117,9 @@ def cmd_tray(args: argparse.Namespace) -> int:
     # az ezt megelozoen keletkezo hiba nyomtalanul elveszne -- pontosan ez adta
     # a "duplan kattintottam, nem tortent semmi" tunetet.
     config_file = args.config or config_path()
-    write_default_config(config_file)
     setup_logging(logging.WARNING, console=args.verbose)
+    # A naplozas utan: igy a "config letrehozva" uzenet is a naploba kerul.
+    write_default_config(config_file)
 
     code = _report_missing({**_RUNTIME_PACKAGES, **_TRAY_PACKAGES})
     if code is not None:
@@ -163,7 +164,10 @@ def cmd_run(args: argparse.Namespace) -> int:
             print(_ALREADY_RUNNING_MESSAGE, file=sys.stderr)
             return EXIT_ALREADY_RUNNING
 
-        switcher = RefreshSwitcher(ConfigWatcher(config_file, fallback=config))
+        # --verbose eseten a DEBUG szint rogzitett, a config nem irhatja felul.
+        switcher = RefreshSwitcher(
+            ConfigWatcher(config_file, fallback=config), follow_log_level=not args.verbose
+        )
         print(f"Figyeles indul. Config: {config_file}  (Ctrl+C a kilepeshez)")
         try:
             switcher.run()
@@ -266,6 +270,11 @@ def cmd_install(args: argparse.Namespace) -> int:
         return code
     print("A program minden bejelentkezeskor automatikusan elindul.")
     print()
+    # Ujratelepiteskor (pl. csomagfrissites utan) a regi peldany meg futhat, es
+    # az uj -- az egypeldany-vedelem miatt -- azonnal kilepne. Elobb leallitjuk.
+    stopped = scheduler.stop()
+    if stopped.ok and stopped.stdout.strip():
+        print(stopped.stdout.strip())
     return _report(scheduler.start(), "Azonnali inditas kesz.")
 
 

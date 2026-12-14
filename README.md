@@ -3,7 +3,7 @@
 Windows 11 program, ami automatikusan valtoztatja a kijelzo frissitesi
 frekvenciajat jatekok inditasakor es leallitasakor.
 
-**Szerzo:** ManSzabi · **Verzio:** 2.0
+**Szerzo:** ManSzabi · **Verzio:** 2.1
 
 ## Funkciok
 
@@ -47,7 +47,7 @@ modon.
 
 | Parancs | Mit csinal |
 |---------|------------|
-| `telepites.bat` | Telepites vagy javitas (barmikor ujra futtathato) |
+| `telepites.bat` | Telepites vagy javitas (barmikor ujra futtathato; a futo peldanyt ujrainditja) |
 | `telepites.bat frissit` | A csomagok frissitese a legujabb verziora |
 | `telepites.bat admin` | Emelt jogu feladat (adminkent futo jatekok figyelesehez) |
 | `eltavolitas.bat` | Az automatikus inditas kikapcsolasa |
@@ -108,7 +108,7 @@ alapertelmezett frekvenciat.
 ## Beallitasok
 
 A `config.json` fajlt kell szerkeszteni. **A program menet kozben ujraolvassa**,
-nem kell ujrainditani. Hibas JSON eseten az utolso ervenyes beallitas marad
+nem kell ujrainditani -- ez a `log_level`-re is vonatkozik. Hibas JSON eseten az utolso ervenyes beallitas marad
 ervenyben, es a hiba a naploba kerul.
 
 ```json
@@ -133,14 +133,18 @@ ervenyben, es a hiba a naploba kerul.
 | `monitor` | Monitor sorszama (1 = elso) **vagy** neve (pl. `"\\\\.\\DISPLAY2"`, `"AW2725"`) | `1` |
 | `default_refresh_rate` | Frekvencia Hz-ben, ha nem fut jatek | `60` |
 | `check_interval` | Ellenorzes gyakorisaga masodpercben (0.5–3600) | `5` |
-| `enforce_default` | Jatek nelkul is kenyszeritse-e az alapertelmezettet | `true` |
-| `restore_on_exit` | Kilepeskor allitsa-e vissza az alapertelmezettet | `true` |
-| `log_level` | `DEBUG` / `INFO` / `WARNING` / `ERROR` | `WARNING` |
+| `enforce_default` | Jatek nelkul is kenyszeritse-e az alapertelmezettet (`true`/`false`) | `true` |
+| `restore_on_exit` | Kilepeskor allitsa-e vissza az alapertelmezettet (`true`/`false`) | `true` |
+| `log_level` | `DEBUG` / `INFO` / `WARNING` / `ERROR` / `CRITICAL` | `WARNING` |
 | `games` | `"exe_nev": frekvencia_hz` parok | `{}` |
 
 A jatek exe nevet a Feladatkezeloben (Task Manager) nezheted meg futas kozben.
 A nev **kis/nagybetu-fuggetlen**, es a `.exe` vegzodes elhagyhato — a `"cs2"`
 es a `"CS2.exe"` ugyanazt jelenti.
+
+A `true`/`false` beallitasok csak valodi JSON logikai erteket fogadnak el: az
+idezojeles `"false"` hiba (Pythonban igaznak szamitana, vagyis pont a
+forditottjat tenne).
 
 ## Eroforrasigeny
 
@@ -173,9 +177,9 @@ minden korben ujraepul, igy a megszunt processzek nem maradnak benne.
 | **Ket jatek fut egyszerre** | Az **eloszor elinditott** jatek frekvenciaja marad ervenyben. A masodik jatek beallitasa nem ervenyesul. |
 | **Az elso jatek bezarul, a masodik fut tovabb** | A masodik jatek beallitasa lep ervenybe. Es igy tovabb, amig van futo jatek. |
 | **A jatek a hatterben fut (visszateres az asztalra)** | **Semmi** — a program a *futo processzt* figyeli, nem az elotereben levot. A frekvencia valtozatlan marad, nincs villogas. |
-| **Minden jatek bezarul** | Visszaall a `default_refresh_rate` ertekre. |
+| **Minden jatek bezarul** | Visszaall a `default_refresh_rate` ertekre. `enforce_default: false` eseten a jatek *elotti* (kezzel allitott) frekvenciara all vissza -- kilepeskor is. |
 | **A kert Hz-et nem tudja a monitor** | A program **nem** valtoztat semmit, a monitor a jelenlegi modjan marad. A tray ikon **borostyan** szinu lesz, a tooltip kiirja a tamogatott frekvenciakat, es a naploba is bekerul — **egyszer**, nem minden korben. A config javitasa utan magatol ujraprobalja. |
-| **A Windowsban alacsonyabb Hz van beallitva a kertnel** | `enforce_default: true` (alapertelmezett) eseten a program felemeli a `default_refresh_rate` ertekre. Ha kezzel akarod allitani a Hz-et, allitsd `enforce_default: false`-ra — ekkor csak jatek indulasakor nyul hozza. |
+| **A Windowsban alacsonyabb Hz van beallitva a kertnel** | `enforce_default: true` (alapertelmezett) eseten a program felemeli a `default_refresh_rate` ertekre. Ha kezzel akarod allitani a Hz-et, allitsd `enforce_default: false`-ra — ekkor csak jatek indulasakor nyul hozza, es a jatek bezarasa utan visszaadja a korabbi erteket. |
 | **Alvas / hibernalas utan a Windows visszaall 60 Hz-re** | A program a Windows energia-esemenyeire is felirakozik, ezert az ebredes *azonnal* ellenorzest valt ki -- nem kell megvarni a kovetkezo `check_interval`-t. Ilyenkor a gyorsitotarazott dontesek (tamogatott modok, korabbi hibak) is elavulnak, es ujra megkerdezzuk a drivert. |
 | **Ebredes utan a monitor meg nem jelentkezett be** | Par masodpercig nem talalhato: a program ujraprobal, es mivel az ebredes nullazza a hibaritkitast, a helyreallas masodperceken belul megtortenik. Az alvas es az ebredes idopontja is bekerul a naploba. |
 | **Kijelzo kihuzasa futas kozben** | Ha a kivalasztott monitor eltunt, a tray ikon **piros** lesz, es a naploba hiba kerul. A program **nem all le**, hanem egyre ritkabban ujraprobal (max. 60 mp), es visszadugaskor magatol helyreall. |

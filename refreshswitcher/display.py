@@ -176,11 +176,6 @@ def current_mode(device_name: str | None = None) -> DisplayMode:
     )
 
 
-def current_refresh_rate(device_name: str | None = None) -> int:
-    """A megadott megjelenito aktualis frissitesi frekvenciaja Hz-ben."""
-    return current_mode(device_name).frequency
-
-
 class RefreshRateCache:
     """Felbontasonkent gyorsitotarazza a tamogatott frekvenciakat.
 
@@ -228,14 +223,13 @@ def supported_refresh_rates(device_name: str | None = None) -> tuple[int, ...]:
 
 def set_refresh_rate(device_name: str | None, hz: int) -> bool:
     """Beallitja a frissitesi frekvenciat. ``True``, ha sikerult (vagy mar jo volt)."""
-    mode = current_mode(device_name)
-    if mode.frequency == hz:
-        return True
-
+    # Egyetlen lekerdezes: ugyanezt a DEVMODE-ot modositjuk es adjuk vissza.
     try:
         dm = win32api.EnumDisplaySettings(device_name, win32con.ENUM_CURRENT_SETTINGS)
     except Exception as exc:
         raise DisplayError(f"Nem sikerult lekerdezni a jelenlegi modot: {exc}") from exc
+    if dm.DisplayFrequency == hz:
+        return True
 
     dm.DisplayFrequency = hz
     dm.Fields = (

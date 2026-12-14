@@ -5,9 +5,9 @@ Javitasok a korabbi valtozathoz kepest:
 * A munkaszal **a tray ikon elkeszulte utan** indul (``pystray`` ``setup``
   callback). Regen az elso allapotertesites elveszett, mert ``self.icon`` meg
   ``None`` volt -- az ikon indulaskor rossz Hz-et mutatott.
-* A munkaszal **nem daemon**, es kilepeskor megvarjuk: igy lefut a
-  frekvencia-visszaallitas. A daemon szal a folyamat kilepesekor azonnal
-  meghalt volna, a ``finally`` ag lefutasa nelkul.
+* Kilepeskor a munkaszalat **kifejezetten megvarjuk** (legfeljebb
+  ``SHUTDOWN_TIMEOUT`` ideig), igy lefut a frekvencia-visszaallitas. A szal
+  ettol meg daemon: ha beragadna, ne tartsa eletben lathatatlanul a folyamatot.
 * Az ikonok **gyorsitotarazottak**, es pontosan a rendszer altal kert
   meretben (SM_CXSMICON) keszulnek, 8x supersampling utan LANCZOS
   kicsinyitessel -- eles kep minden DPI-skalazason.
