@@ -14,9 +14,9 @@ if exist ".venv\Scripts\python.exe" set "PY=.venv\Scripts\python.exe"
 echo Hasznalt Python: %PY%
 echo.
 
-"%PY%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" 2>nul
+"%PY%" -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)" 2>nul
 if errorlevel 1 (
-    echo HIBA: Python 3.10 vagy ujabb szukseges.
+    echo HIBA: Python 3.11 vagy ujabb szukseges.
     echo Futtasd eloszor a telepites.bat fajlt.
     pause
     exit /b 1
