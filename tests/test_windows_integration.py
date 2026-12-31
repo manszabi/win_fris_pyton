@@ -68,6 +68,7 @@ class _Tray:
         config.write_text('{"enforce_default": false, "log_level": "DEBUG"}', encoding="utf-8")
         self._env = {
             **os.environ,
+            "PYSTRAY_BACKEND": "win32",  # a tobbi teszt a hamis hatteret allitja be
             "REFRESHSWITCHER_CONFIG": str(config),
             "REFRESHSWITCHER_LOG": str(self.log),
         }
@@ -293,10 +294,12 @@ def plain_user_report():
         Start-Process -FilePath '{sys.executable}' -ArgumentList '{arguments}' -Credential $credential `
             -WorkingDirectory '{shared}' -WindowStyle Hidden -Wait
     """
+    # A PowerShell 7 modulmappait orokolve a Windows sajat PowerShellje nem talalja a moduljait.
+    environment = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
     try:
         done = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", textwrap.dedent(command)],  # noqa: S607
-            env={**os.environ, "RS_PASSWORD": password},
+            env={**environment, "RS_PASSWORD": password},
             capture_output=True,
             timeout=120,
             check=False,

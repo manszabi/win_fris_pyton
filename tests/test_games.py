@@ -181,6 +181,8 @@ class TestProcessList:
         assert len(common) > 5
         for proc in common[:20]:
             try:
-                assert proc.name().lower() == snapshot[proc.pid].lower()
+                name = proc.name()
             except psutil.Error:
                 continue
+            # A vedett rendszerfolyamatok ("Secure System") nevet a psutil uresen adja.
+            assert name.lower() in ("", snapshot[proc.pid].lower())

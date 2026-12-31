@@ -943,7 +943,9 @@ def test_backoff_never_checks_more_often_than_configured(make_switcher, displays
     assert all(switcher._tick() >= 600 for _ in range(10))
 
 
-@pytest.mark.parametrize("content", ['{"check_interval": ' + "9" * 5000 + "}", "[" * 100_000])
+@pytest.mark.parametrize(
+    "content", ['{"check_interval": ' + "9" * 5000 + "}", "[" * 100_000], ids=["5000 jegy", "mely agyazas"]
+)
 def test_strange_config_does_not_kill_the_loop(make_switcher, tmp_path, content):
     """Az ilyen fajl nem ``JSONDecodeError``-t ad: a figyelo szal szo nelkul leallt."""
     switcher, states = make_switcher()
