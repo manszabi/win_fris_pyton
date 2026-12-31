@@ -137,7 +137,9 @@ jobs:
           $exe = Start-Process dist\RefreshSwitcher.exe -PassThru
           try {
             $deadline = (Get-Date).AddSeconds(60)
-            while (-not (Select-String -Quiet 'Figyelociklus indul' $env:REFRESHSWITCHER_LOG -ErrorAction Ignore)) {
+            # A meg nem letezo naplo a Select-Stringnek -ErrorAction mellett is vegzetes hiba.
+            while (-not ((Test-Path $env:REFRESHSWITCHER_LOG) -and
+                         (Select-String -Quiet 'Figyelociklus indul' $env:REFRESHSWITCHER_LOG))) {
               if ($exe.HasExited -or (Get-Date) -gt $deadline) { throw 'Az exe nem indult el.' }
               Start-Sleep -Milliseconds 200
             }
