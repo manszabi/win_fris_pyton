@@ -18,14 +18,15 @@ logger = logging.getLogger(__name__)
 #: gyorsfelhasznalo-valtas eseten minden munkamenetnek sajat tray ikonja lehet.
 MUTEX_NAME = r"Local\RefreshSwitcher-9f2c1d54-singleton"
 
+ERROR_ACCESS_DENIED = 5
 ERROR_ALREADY_EXISTS = 183
 
 
 class SingleInstance:
     """Context manager: ``acquired`` jelzi, hogy mienk-e az egyetlen peldany."""
 
-    def __init__(self, name: str = MUTEX_NAME) -> None:
-        self._name = name
+    def __init__(self, name: str | None = None) -> None:
+        self._name = name or MUTEX_NAME
         self._handle = None
         self.acquired = False
 
@@ -42,7 +43,15 @@ class SingleInstance:
         try:
             handle = win32event.CreateMutex(None, True, self._name)
             last_error = win32api.GetLastError()
-        except Exception:  # a mutex hianya nem vegzetes, csak nincs egypeldany-vedelem
+        except Exception as exc:
+            if getattr(exc, "winerror", None) == ERROR_ACCESS_DENIED:
+                # A mutex letezik, csak nekunk nincs hozza jogunk: egy emelt
+                # (rendszergazdai) joggal futo peldanye. Ket peldany egymas
+                # ellen dolgozna, tehat ez is "mar fut".
+                logger.warning("Mar fut egy rendszergazdai joggal inditott peldany.")
+                self.acquired = False
+                return self
+            # A mutex hianya kulonben nem vegzetes, csak nincs egypeldany-vedelem.
             logger.warning("Nem sikerult letrehozni az egypeldany-mutexet.", exc_info=True)
             self.acquired = True
             return self

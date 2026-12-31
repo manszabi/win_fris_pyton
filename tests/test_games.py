@@ -2,148 +2,185 @@
 
 from __future__ import annotations
 
+import os
+import sys
+
+import psutil
 import pytest
 
-from refreshswitcher.games import find_active_game, iter_running_games, reset_name_cache
-from tests.conftest import FakeProcess, fake_process_iter
+import refreshswitcher.games as games_module
+from refreshswitcher.games import find_active_game, iter_running_games
 
 GAMES = {"a.exe": 240, "b.exe": 360, "c.exe": 144}
 
 
-@pytest.fixture
-def name_calls(fake_processes, monkeypatch):
-    """A ``Process.name()`` hivasok naploja -- a gyorsitotar meresehez."""
-    import refreshswitcher.games as games_module
-
-    calls: list[int] = []
-    monkeypatch.setattr(games_module.psutil, "process_iter", fake_process_iter(fake_processes, calls))
-    return calls
-
-
-@pytest.fixture
-def procs(name_calls, fake_processes):
-    """A processzlista ``(pid, nev, inditasi ido)`` harmasokkal."""
-    return fake_processes
-
-
-def test_no_games_configured_returns_none(procs):
-    procs.append((1, "a.exe", 100.0))
+def test_no_games_configured_returns_none(fake_processes):
+    fake_processes.append((1, "a.exe", 100.0))
     assert find_active_game({}) is None
 
 
-def test_no_matching_process_returns_none(procs):
-    procs.append((1, "explorer.exe", 100.0))
+def test_no_matching_process_returns_none(fake_processes):
+    fake_processes.append((1, "explorer.exe", 100.0))
     assert find_active_game(GAMES) is None
 
 
-def test_single_game_is_matched(procs):
-    procs.append((1, "a.exe", 100.0))
+def test_single_game_is_matched(fake_processes):
+    fake_processes.append((1, "a.exe", 100.0))
     match = find_active_game(GAMES)
     assert match is not None
     assert match.refresh_rate == 240
     assert match.display_name == "a"
 
 
-def test_first_launched_game_wins_not_the_highest_hz(procs):
+def test_process_names_are_case_insensitive(fake_processes):
+    fake_processes.append((1, "A.EXE", 100.0))
+    assert find_active_game(GAMES).process_name == "a.exe"
+
+
+def test_first_launched_game_wins_not_the_highest_hz(fake_processes):
     """1. forgatokonyv: a masodikkent inditott jatek beallitasa nem ervenyesul."""
-    procs.append((1, "a.exe", 100.0))  # eloszor indult, 240 Hz
-    procs.append((2, "b.exe", 200.0))  # kesobb indult, 360 Hz
+    fake_processes.append((1, "a.exe", 100.0))  # eloszor indult, 240 Hz
+    fake_processes.append((2, "b.exe", 200.0))  # kesobb indult, 360 Hz
     match = find_active_game(GAMES)
     assert match is not None
     assert match.process_name == "a.exe"
     assert match.refresh_rate == 240
 
 
-def test_detection_order_does_not_matter(procs):
+def test_detection_order_does_not_matter(fake_processes):
     """A processzek bejarasi sorrendje nem befolyasolja az eredmenyt."""
-    procs.append((2, "b.exe", 200.0))
-    procs.append((1, "a.exe", 100.0))
+    fake_processes.append((2, "b.exe", 200.0))
+    fake_processes.append((1, "a.exe", 100.0))
     assert find_active_game(GAMES).process_name == "a.exe"
 
 
-def test_second_game_takes_over_when_first_exits(procs):
-    procs.extend([(1, "a.exe", 100.0), (2, "b.exe", 200.0), (3, "c.exe", 300.0)])
+def test_second_game_takes_over_when_first_exits(fake_processes):
+    fake_processes.extend([(1, "a.exe", 100.0), (2, "b.exe", 200.0), (3, "c.exe", 300.0)])
     assert find_active_game(GAMES).process_name == "a.exe"
 
-    procs.remove((1, "a.exe", 100.0))
+    fake_processes.remove((1, "a.exe", 100.0))
     assert find_active_game(GAMES).process_name == "b.exe"
 
-    procs.remove((2, "b.exe", 200.0))
+    fake_processes.remove((2, "b.exe", 200.0))
     assert find_active_game(GAMES).process_name == "c.exe"
 
-    procs.clear()
+    fake_processes.clear()
     assert find_active_game(GAMES) is None
 
 
-def test_two_instances_of_the_same_game(procs):
-    procs.extend([(5, "a.exe", 100.0), (6, "a.exe", 150.0)])
+def test_two_instances_of_the_same_game(fake_processes):
+    fake_processes.extend([(5, "a.exe", 100.0), (6, "a.exe", 150.0)])
     match = find_active_game(GAMES)
     assert match is not None and match.pid == 5
 
 
-def test_unknown_start_time_sorts_last(procs):
-    procs.append((1, "b.exe", None))  # AccessDenied eset: nincs inditasi ido
-    procs.append((2, "a.exe", 500.0))
+def test_unknown_start_time_sorts_last(fake_processes):
+    fake_processes.append((1, "b.exe", None))  # AccessDenied eset: nincs inditasi ido
+    fake_processes.append((2, "a.exe", 500.0))
     assert find_active_game(GAMES).process_name == "a.exe"
 
 
-def test_iter_running_games_is_sorted_by_start_time(procs):
-    procs.extend([(3, "c.exe", 300.0), (1, "a.exe", 100.0), (2, "b.exe", 200.0)])
+def test_iter_running_games_is_sorted_by_start_time(fake_processes):
+    fake_processes.extend([(3, "c.exe", 300.0), (1, "a.exe", 100.0), (2, "b.exe", 200.0)])
     assert [m.process_name for m in iter_running_games(GAMES)] == ["a.exe", "b.exe", "c.exe"]
 
 
-def test_dead_process_during_iteration_is_skipped(monkeypatch):
-    import refreshswitcher.games as games_module
-
-    class _Dead:
-        @property
-        def info(self):
-            raise games_module.psutil.NoSuchProcess(1)
-
-    reset_name_cache()
-    alive = FakeProcess(2, "a.exe", 1.0)
-    monkeypatch.setattr(games_module.psutil, "process_iter", lambda attrs=None: [_Dead(), alive])
+def test_reused_pid_does_not_inherit_the_old_name(fake_processes):
+    """Ugyanaz a pid mas processze lett: a regi nevnek nyoma sem maradhat."""
+    fake_processes.append((7, "a.exe", 100.0))
     assert find_active_game(GAMES).process_name == "a.exe"
 
-
-def test_process_name_is_queried_only_once_per_process(procs, name_calls):
-    """A nev lekerdezese rendszerhivas; koronkent nem ismetelheto meg."""
-    procs.extend([(pid, f"other{pid}.exe", float(pid)) for pid in range(1, 51)])
-    procs.append((99, "a.exe", 5.0))
-
-    assert find_active_game(GAMES).process_name == "a.exe"
-    assert len(name_calls) == 51, "az elso korben minden processz nevet le kell kerdezni"
-
-    name_calls.clear()
-    for _ in range(10):
-        assert find_active_game(GAMES).process_name == "a.exe"
-    assert name_calls == [], "a mar ismert processzek nevet nem szabad ujra lekerdezni"
-
-    procs.append((100, "b.exe", 600.0))  # egy uj processz indul
-    find_active_game(GAMES)
-    assert name_calls == [100], "csak az uj processz nevet kerdezzuk le"
-
-
-def test_reused_pid_does_not_inherit_the_old_name(procs, name_calls):
-    """A pid ujrahasznositasa uj inditasi idot jelent -- uj lekerdezest is."""
-    procs.append((7, "a.exe", 100.0))
-    assert find_active_game(GAMES).process_name == "a.exe"
-
-    name_calls.clear()
-    procs.clear()
-    procs.append((7, "explorer.exe", 200.0))  # ugyanaz a pid, mas processz
+    fake_processes[:] = [(7, "explorer.exe", 200.0)]
     assert find_active_game(GAMES) is None
-    assert name_calls == [7]
+
+    fake_processes[:] = [(7, "b.exe", 300.0)]
+    match = find_active_game(GAMES)
+    assert (match.process_name, match.started_at) == ("b.exe", 300.0)
 
 
-def test_cache_does_not_grow_with_dead_processes(procs):
-    import refreshswitcher.games as games_module
+def test_game_that_exits_during_the_check_is_skipped(monkeypatch):
+    monkeypatch.setattr(games_module, "list_processes", lambda: [(1, "a.exe"), (2, "b.exe")])
+    monkeypatch.setattr(games_module, "process_start_time", lambda pid: None if pid == 1 else 5.0)
+    assert [m.process_name for m in iter_running_games(GAMES)] == ["b.exe"]
 
-    procs.extend([(pid, "other.exe", float(pid)) for pid in range(1, 31)])
-    find_active_game(GAMES)
-    assert len(games_module._name_cache) == 30
 
-    procs.clear()
-    procs.append((1, "other.exe", 1.0))
-    find_active_game(GAMES)
-    assert len(games_module._name_cache) == 1, "a megszunt processzek bejegyzesei kiesnek"
+def test_start_time_is_queried_only_for_games(monkeypatch):
+    """Az inditasi idohoz meg kell nyitni a processzt -- csak ahol tenyleg kell."""
+    asked: list[int] = []
+    monkeypatch.setattr(
+        games_module, "list_processes", lambda: [(pid, "mas.exe") for pid in range(300)] + [(999, "a.exe")]
+    )
+    monkeypatch.setattr(games_module, "process_start_time", lambda pid: asked.append(pid) or 1.0)
+    assert find_active_game(GAMES).pid == 999
+    assert asked == [999]
+
+
+class TestProcessList:
+    """A processzlista forrasa: Toolhelp-pillanatkep, tartalekkent a psutil."""
+
+    class _Process:
+        def __init__(self, pid, name):
+            self.pid = pid
+            self._name = name
+
+        def name(self):
+            if isinstance(self._name, Exception):
+                raise self._name
+            return self._name
+
+    def test_one_failing_process_does_not_hide_the_others(self, monkeypatch):
+        """Egyetlen varatlan ``OSError`` miatt korabban *egy* jatekot sem ismertunk fel."""
+        monkeypatch.setattr(
+            games_module.psutil,
+            "process_iter",
+            lambda *args, **kwargs: [
+                self._Process(1, OSError("varatlan rendszerhiba")),
+                self._Process(2, psutil.AccessDenied(2)),
+                self._Process(3, psutil.NoSuchProcess(3)),
+                self._Process(4, "a.exe"),
+            ],
+        )
+        assert games_module._psutil_processes() == [(4, "a.exe")]
+
+    def test_snapshot_failure_falls_back_to_psutil(self, monkeypatch):
+        def _fail():
+            raise OSError("nincs pillanatkep")
+
+        monkeypatch.setattr(games_module.sys, "platform", "win32")
+        monkeypatch.setattr(games_module, "_snapshot_processes", _fail)
+        monkeypatch.setattr(games_module, "_psutil_processes", lambda: [(4, "a.exe")])
+        assert games_module.list_processes() == [(4, "a.exe")]
+
+    def test_own_process_is_listed_with_its_start_time(self):
+        """Valodi lekerdezes, hamisitas nelkul -- Windowson a Toolhelp-pillanatkepbol."""
+        names = dict(games_module.list_processes())
+        assert names[os.getpid()].lower() == psutil.Process().name().lower()
+        assert games_module.process_start_time(os.getpid()) == psutil.Process().create_time()
+
+    def test_start_time_of_a_dead_process_is_none(self, monkeypatch):
+        def _gone(pid):
+            raise psutil.NoSuchProcess(pid)
+
+        monkeypatch.setattr(games_module.psutil, "Process", _gone)
+        assert games_module.process_start_time(1) is None
+
+    def test_inaccessible_start_time_is_unknown_not_missing(self, monkeypatch):
+        """Az emelt joggal futo jatek inditasi ideje nem olvashato, de a jatek fut."""
+
+        def _denied(pid):
+            raise psutil.AccessDenied(pid)
+
+        monkeypatch.setattr(games_module.psutil, "Process", _denied)
+        assert games_module.process_start_time(1) == games_module._UNKNOWN_START
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="a Toolhelp API csak Windowson letezik")
+    def test_snapshot_agrees_with_psutil(self):
+        snapshot = dict(games_module._snapshot_processes())
+        assert len(snapshot) > 5
+        common = [proc for proc in psutil.process_iter() if proc.pid in snapshot and proc.pid > 4]
+        assert len(common) > 5
+        for proc in common[:20]:
+            try:
+                assert proc.name().lower() == snapshot[proc.pid].lower()
+            except psutil.Error:
+                continue

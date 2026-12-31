@@ -36,15 +36,37 @@ _log_file: Path | None = None
 _lock = threading.Lock()
 
 
+class _SharedRotatingFileHandler(logging.handlers.RotatingFileHandler):
+    """Forgathato naplofajl, ami egy sikertelen forgatast is tulel.
+
+    Windowson nem nevezheto at egy fajl, amit mas folyamat is nyitva tart (pl.
+    a tray mellett futo ``refreshswitcher status``). Az alapvaltozat ilyenkor
+    lezarja a fajlt, a hibat a -- ``pythonw.exe`` alatt nem letezo -- konzolra
+    irna, es a bejegyzes elveszik. Mi folytatjuk a regi fajlt; a forgatas a
+    kovetkezo bejegyzesnel ujra sorra kerul.
+    """
+
+    def doRollover(self) -> None:
+        try:
+            super().doRollover()
+        except OSError:
+            if self.stream is None:
+                self.stream = self._open()
+
+
 def _build_file_handler(path: Path) -> logging.Handler | None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.handlers.RotatingFileHandler(
+        handler = _SharedRotatingFileHandler(
             path,
             maxBytes=MAX_LOG_BYTES,
             backupCount=BACKUP_COUNT,
             encoding="utf-8",
-            delay=True,
+            # Azonnal megnyitjuk: csak igy derul ki, hogy a mappa irhato-e.
+            # Kesleltetett megnyitasnal a jogosultsagi hiba az elso
+            # bejegyzesnel jelentkezne, amikor mar nincs hova valtani -- a
+            # naplo csendben elveszne.
+            delay=False,
         )
     except OSError:
         return None

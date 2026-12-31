@@ -14,6 +14,7 @@ Fontos kulonbsegek a korabbi implementaciohoz kepest:
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Final
 
@@ -30,6 +31,8 @@ DISPLAY_DEVICE_PRIMARY_DEVICE: Final = 0x00000004
 
 CDS_UPDATEREGISTRY: Final = 0x00000001
 CDS_TEST: Final = 0x00000002
+
+DM_DISPLAYORIENTATION: Final = 0x00000080
 
 #: 0 = dinamikus valtas, a registrybe *nem* irodik be. Szandekos: ha a program
 #: osszeomlik, az ujrainditas a felhasznalo eredeti beallitasat hozza vissza.
@@ -221,8 +224,31 @@ def supported_refresh_rates(device_name: str | None = None) -> tuple[int, ...]:
     return _query_supported_rates(device_name, current_mode(device_name))
 
 
-def set_refresh_rate(device_name: str | None, hz: int) -> bool:
-    """Beallitja a frissitesi frekvenciat. ``True``, ha sikerult (vagy mar jo volt)."""
+def nearest_rate(desired: int, supported: Collection[int]) -> int | None:
+    """A kert frekvenciahoz tartozo, tenylegesen beallithato ertek.
+
+    A Windows egesz Hz-ben jelenti a frekvenciakat, a monitorok viszont gyakran
+    tort ertekkel dolgoznak: az 59,94 Hz-bol 59, a 239,76 Hz-bol 239 lesz. Aki
+    240-et ir a configba, az ezt a modot keri, ezert az 1 Hz-en beluli szomszed
+    is megfelel (eloszor a lefele kerekitett). ``None``, ha ilyen sincs.
+
+    Ures lista eseten (a driver nem ad modlistat) a kert erteket adja vissza:
+    ilyenkor a ``CDS_TEST`` donti el, hogy beallithato-e.
+    """
+    if not supported or desired in supported:
+        return desired
+    for candidate in (desired - 1, desired + 1):
+        if candidate in supported:
+            return candidate
+    return None
+
+
+def set_refresh_rate(device_name: str | None, hz: int, *, failure_level: int = logging.WARNING) -> bool:
+    """Beallitja a frissitesi frekvenciat. ``True``, ha sikerult (vagy mar jo volt).
+
+    ``failure_level``: ezen a szinten kerul a naploba az elutasitas oka. Az
+    ismetelt probalkozasok lejjebb vihetik, hogy ne irjak tele a naplot.
+    """
     # Egyetlen lekerdezes: ugyanezt a DEVMODE-ot modositjuk es adjuk vissza.
     try:
         dm = win32api.EnumDisplaySettings(device_name, win32con.ENUM_CURRENT_SETTINGS)
@@ -232,14 +258,17 @@ def set_refresh_rate(device_name: str | None, hz: int) -> bool:
         return True
 
     dm.DisplayFrequency = hz
+    # Az elforgatast is at kell adnunk, ha a driver megadta: allo (portre)
+    # monitoron a szelesseg es a magassag mar felcserelve jon vissza.
     dm.Fields = (
         win32con.DM_PELSWIDTH | win32con.DM_PELSHEIGHT | win32con.DM_BITSPERPEL | win32con.DM_DISPLAYFREQUENCY
-    )
+    ) | (dm.Fields & DM_DISPLAYORIENTATION)
 
     # Eloszor csak teszteljuk: igy nem kockaztatunk fekete kepernyot.
     probe = win32api.ChangeDisplaySettingsEx(device_name, dm, CDS_TEST)
     if probe != 0:
-        logger.warning(
+        logger.log(
+            failure_level,
             "A %d Hz nem allithato be a(z) %s monitoron: %s",
             hz,
             device_name or "elsodleges",
@@ -252,7 +281,8 @@ def set_refresh_rate(device_name: str | None, hz: int) -> bool:
         logger.info("Frissitesi frekvencia beallitva: %d Hz (%s)", hz, device_name or "elsodleges")
         return True
 
-    logger.error(
+    logger.log(
+        failure_level,
         "Nem sikerult beallitani a %d Hz-et a(z) %s monitoron: %s",
         hz,
         device_name or "elsodleges",

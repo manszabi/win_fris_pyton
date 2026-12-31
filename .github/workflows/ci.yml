@@ -12,6 +12,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# A CI csak olvassa a repot; irasi jogra semmi szuksege.
+permissions:
+  contents: read
+
 jobs:
   check:
     name: ${{ matrix.os }} / Python ${{ matrix.python-version }}
@@ -26,9 +30,9 @@ jobs:
         python-version: ["3.11", "3.12", "3.13", "3.14"]
 
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -47,8 +51,12 @@ jobs:
       - name: Formazas ellenorzese (ruff format)
         run: python -m ruff format --check .
 
+      # Mindket platformra: a Windows-specifikus agakat a mypy Linuxon kihagyna
+      # (es forditva), igy viszont a fejlesztoi gepen is minden kiderul.
       - name: Tipusellenorzes (mypy)
-        run: python -m mypy
+        run: |
+          python -m mypy --platform win32
+          python -m mypy --platform linux
 
       - name: Tesztek (pytest)
         run: python -m pytest -q
@@ -56,15 +64,56 @@ jobs:
       - name: Konfiguracio ervenyessege
         run: python -m refreshswitcher check
 
+  install:
+    name: Telepites es eltavolitas
+    needs: check
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        # A .bat fajlok a vegen billentyure varnak (pause): az ures bemenet
+        # (< nul) ezt azonnal atugorja.
+        shell: cmd
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: telepites.bat
+        run: telepites.bat < nul
+
+      - name: A program fut, a feladat letezik
+        run: |
+          .venv\Scripts\python -m refreshswitcher task-status || exit /b 1
+          .venv\Scripts\python -c "import sys; from refreshswitcher.stopsignal import instance_running; sys.exit(not instance_running())"
+
+      - name: telepites.bat ujra, futo program mellett
+        run: telepites.bat frissit < nul
+
+      - name: eltavolitas.bat
+        run: eltavolitas.bat < nul
+
+      - name: Nem maradt utana sem program, sem feladat
+        run: |
+          .venv\Scripts\python -c "import sys; from refreshswitcher.stopsignal import instance_running; sys.exit(instance_running())" || exit /b 1
+          schtasks /query /tn DisplayRefreshRateSwitcher && exit /b 1
+          exit /b 0
+
+      - name: Naplo
+        if: always()
+        run: if exist refreshswitcher.log type refreshswitcher.log
+
   build:
     name: Windows exe build
     needs: check
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -78,10 +127,32 @@ jobs:
       - name: Exe forditasa
         run: python -m PyInstaller --noconfirm --clean RefreshSwitcher.spec
 
+      - name: Az exe elindul, es szabalyosan leallithato
+        # A csomagolas hibai (kimaradt modul, hibas belepesi pont) csak futas
+        # kozben, konzol nelkul jelentkeznek.
+        run: |
+          $env:REFRESHSWITCHER_LOG = "$env:RUNNER_TEMP\exe.log"
+          $env:REFRESHSWITCHER_CONFIG = "$env:RUNNER_TEMP\config.json"
+          '{"enforce_default": false, "log_level": "INFO"}' | Set-Content $env:REFRESHSWITCHER_CONFIG
+          $exe = Start-Process dist\RefreshSwitcher.exe -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(60)
+            while (-not (Select-String -Quiet 'Figyelociklus indul' $env:REFRESHSWITCHER_LOG -ErrorAction Ignore)) {
+              if ($exe.HasExited -or (Get-Date) -gt $deadline) { throw 'Az exe nem indult el.' }
+              Start-Sleep -Milliseconds 200
+            }
+            # Magat az exe-t kerjuk meg: igy a parancsai is ellenorizve vannak.
+            $stop = Start-Process dist\RefreshSwitcher.exe stop -PassThru -Wait
+            if ($stop.ExitCode -ne 0) { throw "A stop kilepesi kodja: $($stop.ExitCode)" }
+            if (-not $exe.WaitForExit(20000)) { throw 'Az exe a stop utan is fut.' }
+          } finally {
+            Get-Content $env:REFRESHSWITCHER_LOG -ErrorAction Ignore
+          }
+
       - name: Alapertelmezett config a dist melle
         run: Copy-Item config.json dist/config.json
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with:
           name: RefreshSwitcher-windows
           path: |

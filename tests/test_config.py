@@ -200,3 +200,38 @@ class TestDefaultConfigCreation:
         target = tmp_path / "config.json"
         monkeypatch.setattr(Path, "write_text", lambda *a, **k: (_ for _ in ()).throw(PermissionError()))
         assert write_default_config(target) is False
+
+
+class TestUnusualFiles:
+    """Ezek nem ``JSONDecodeError``-t adnak: korabban leallitottak a figyelo szalat."""
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            '{"default_refresh_rate": ' + "9" * 5000 + "}",
+            '{"check_interval": ' + "9" * 400 + "}",
+            "[" * 100_000,
+            '{"check_interval": NaN}',
+            '{"default_refresh_rate": Infinity}',
+            '["nem objektum"]',
+            '"szoveg"',
+        ],
+        ids=["5000 jegy", "400 jegy", "mely agyazas", "NaN", "vegtelen", "lista", "szoveg"],
+    )
+    def test_is_a_config_error(self, tmp_path, content):
+        path = tmp_path / "config.json"
+        path.write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigError):
+            Config.load(path)
+
+    def test_repeated_game_with_a_different_rate(self, tmp_path):
+        """Bemasolt, de at nem nevezett sor: a JSON szerint csendben az utolso nyerne."""
+        path = tmp_path / "config.json"
+        path.write_text('{"games": {"a.exe": 144, "a.exe": 240}}', encoding="utf-8")
+        with pytest.raises(ConfigError, match=r"a\.exe.*144.*240"):
+            Config.load(path)
+
+    def test_repeated_key_with_the_same_value_is_harmless(self, tmp_path):
+        path = tmp_path / "config.json"
+        path.write_text('{"games": {"a.exe": 144, "a.exe": 144}}', encoding="utf-8")
+        assert dict(Config.load(path).games) == {"a.exe": 144}

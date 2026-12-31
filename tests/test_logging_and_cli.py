@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
+import signal
 import threading
+import time
 
 import pytest
 
@@ -61,22 +64,69 @@ def test_logger_does_not_propagate_to_root(isolated_logging):
     assert logging.getLogger("refreshswitcher").propagate is False
 
 
-def test_falls_back_to_user_dir_when_app_dir_is_unwritable(isolated_logging, tmp_path, monkeypatch):
-    """C:\\Program Files alol futva sem szabad elszallnia az indulasnak."""
-    unwritable = tmp_path / "readonly" / "app.log"
+def test_falls_back_to_user_dir_when_the_log_cannot_be_opened(isolated_logging, tmp_path, monkeypatch):
+    """C:\\Program Files alol futva a naplo a felhasznalo sajat mappajaba kerul.
+
+    A mappa maga ott letezik, csak a fajl nem nyithato meg. Korabban a megnyitas
+    az elso bejegyzesig varatott magara: a program ervenyes naplofajlt jelentett,
+    a bejegyzesek pedig nyomtalanul elvesztek.
+    """
+    unwritable = tmp_path / "app.log"
+    unwritable.mkdir()  # mappat irasra megnyitni sehol nem lehet, rendszergazdakent sem
     monkeypatch.setenv("REFRESHSWITCHER_LOG", str(unwritable))
-    fallback = tmp_path / "userdata"
-    monkeypatch.setattr(isolated_logging, "user_data_dir", lambda: fallback)
+    monkeypatch.setattr(isolated_logging, "user_data_dir", lambda: tmp_path / "userdata")
 
-    real_handler = isolated_logging._build_file_handler
+    path = isolated_logging.setup_logging(logging.INFO)
+    assert path == tmp_path / "userdata" / isolated_logging.LOG_FILENAME
+    logging.getLogger("refreshswitcher.test").warning("ez nem veszhet el")
+    assert "ez nem veszhet el" in path.read_text(encoding="utf-8")
 
-    def _fail_for_app_dir(path):
-        if path == unwritable:
-            return None
-        return real_handler(path)
 
-    monkeypatch.setattr(isolated_logging, "_build_file_handler", _fail_for_app_dir)
-    assert isolated_logging.setup_logging(logging.INFO) == fallback / isolated_logging.LOG_FILENAME
+def test_no_writable_location_at_all(isolated_logging, tmp_path, monkeypatch):
+    blocker = tmp_path / "fajl"
+    blocker.write_text("", encoding="utf-8")
+    monkeypatch.setenv("REFRESHSWITCHER_LOG", str(blocker / "app.log"))
+    monkeypatch.setattr(isolated_logging, "user_data_dir", lambda: blocker)
+    assert isolated_logging.setup_logging(logging.INFO) is None
+    assert isolated_logging.current_log_file() is None
+    logging.getLogger("refreshswitcher.test").warning("nem dobhat hibat")
+
+
+class TestRotation:
+    """Forgataskor sem veszhet el bejegyzes."""
+
+    @pytest.fixture
+    def small_log(self, isolated_logging, monkeypatch):
+        monkeypatch.setattr(isolated_logging, "MAX_LOG_BYTES", 300)
+        return isolated_logging.setup_logging(logging.INFO)
+
+    def test_old_entries_move_to_a_backup(self, small_log):
+        for index in range(10):
+            logging.getLogger("refreshswitcher.test").warning("bejegyzes %d", index)
+        assert "bejegyzes 9" in small_log.read_text(encoding="utf-8")
+        assert small_log.with_name("app.log.1").is_file()
+
+    def test_entries_survive_a_failed_rotation(self, small_log, monkeypatch, capsys):
+        """Windowson a mas folyamat altal is megnyitott naplo nem nevezheto at."""
+        import sys
+
+        def _locked(source, target):
+            raise PermissionError(32, "a fajlt masik folyamat hasznalja")
+
+        other_reader = None
+        if sys.platform == "win32":
+            other_reader = small_log.open(encoding="utf-8")  # a valodi helyzet
+        else:
+            monkeypatch.setattr(logging.handlers.os, "rename", _locked)
+        try:
+            for index in range(20):
+                logging.getLogger("refreshswitcher.test").warning("bejegyzes %d", index)
+        finally:
+            if other_reader is not None:
+                other_reader.close()
+        content = small_log.read_text(encoding="utf-8")
+        assert all(f"bejegyzes {index}\n" in content for index in range(20))
+        assert "Logging error" not in capsys.readouterr().err
 
 
 def test_setup_is_idempotent(isolated_logging):
@@ -118,12 +168,102 @@ def test_single_instance_is_reentrant_off_windows():
         assert guard.acquired
 
 
+class TestSingleInstance:
+    """Hamis ``pywin32`` modulokkal: mit jelent a mutex letrehozasanak eredmenye?"""
+
+    @pytest.fixture
+    def create_mutex(self, monkeypatch):
+        import sys
+        import types
+
+        def _set(result, last_error=0):
+            def _create(_security, _owner, _name):
+                if isinstance(result, Exception):
+                    raise result
+                return result
+
+            monkeypatch.setitem(
+                sys.modules,
+                "win32event",
+                types.SimpleNamespace(CreateMutex=_create, ReleaseMutex=lambda handle: None),
+            )
+            monkeypatch.setitem(
+                sys.modules,
+                "win32api",
+                types.SimpleNamespace(GetLastError=lambda: last_error, CloseHandle=lambda handle: None),
+            )
+            monkeypatch.setitem(sys.modules, "winerror", types.SimpleNamespace(ERROR_ALREADY_EXISTS=183))
+
+        return _set
+
+    @staticmethod
+    def _acquired() -> bool:
+        from refreshswitcher.single_instance import SingleInstance
+
+        with SingleInstance() as guard:
+            return guard.acquired
+
+    def test_first_instance(self, create_mutex):
+        create_mutex(1)
+        assert self._acquired()
+
+    def test_second_instance(self, create_mutex):
+        create_mutex(1, last_error=183)
+        assert not self._acquired()
+
+    def test_an_elevated_instance_also_counts(self, create_mutex, caplog):
+        """A rendszergazdai peldany mutexet nem nyithatjuk meg -- de attol meg fut.
+
+        Korabban ilyenkor a masodik peldany is elindult, es a ketto felvaltva
+        allitgatta a kijelzot.
+        """
+        denied = OSError("hozzaferes megtagadva")
+        denied.winerror = 5
+        create_mutex(denied)
+        with caplog.at_level("WARNING", logger="refreshswitcher.single_instance"):
+            assert not self._acquired()
+        assert any("rendszergazdai" in record.message for record in caplog.records)
+
+    def test_an_unexpected_error_does_not_prevent_starting(self, create_mutex):
+        create_mutex(OSError("valami mas"))
+        assert self._acquired()
+
+
 def test_config_path_env_override(tmp_path, monkeypatch):
     from refreshswitcher.paths import config_path
 
     target = tmp_path / "sajat.json"
     monkeypatch.setenv("REFRESHSWITCHER_CONFIG", str(target))
     assert config_path() == target
+
+
+def test_config_in_the_user_folder_is_used_when_there_is_none_next_to_the_program(tmp_path, monkeypatch):
+    """Ide kerul az alapertelmezett config, ha a program mappaja nem irhato."""
+    from refreshswitcher import paths
+
+    monkeypatch.delenv("REFRESHSWITCHER_CONFIG", raising=False)
+    monkeypatch.setattr(paths, "app_dir", lambda: tmp_path / "program")
+    monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "felhasznalo")
+    primary, fallback = tmp_path / "program" / "config.json", tmp_path / "felhasznalo" / "config.json"
+    assert paths.config_path() == primary
+
+    fallback.parent.mkdir()
+    fallback.write_text("{}", encoding="utf-8")
+    assert paths.config_path() == fallback
+
+    primary.parent.mkdir()
+    primary.write_text("{}", encoding="utf-8")
+    assert paths.config_path() == primary, "a program melletti az elso"
+
+
+@pytest.mark.parametrize("folder", ["site-packages", "Site-Packages", "dist-packages"])
+def test_pip_installed_package_keeps_its_files_in_the_user_folder(tmp_path, monkeypatch, folder):
+    """A pip mappajaba nem valo beallitas es naplo: egy frissites torolhetne."""
+    from refreshswitcher import paths
+
+    monkeypatch.setattr(paths, "__file__", str(tmp_path / folder / "refreshswitcher" / "paths.py"))
+    monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "felhasznalo")
+    assert paths.app_dir() == tmp_path / "felhasznalo"
 
 
 def test_frozen_app_dir_is_next_to_the_exe(tmp_path, monkeypatch):
@@ -172,13 +312,216 @@ class TestCli:
         from refreshswitcher.cli import build_parser
 
         parser = build_parser()
-        for command in ("tray", "run", "status", "check", "install", "remove", "start", "stop"):
+        for command in (
+            "tray",
+            "run",
+            "status",
+            "check",
+            "install",
+            "remove",
+            "start",
+            "stop",
+            "task-status",
+        ):
             assert hasattr(parser.parse_args([command]), "func")
 
     def test_no_command_defaults_to_tray(self):
         from refreshswitcher.cli import build_parser, cmd_tray
 
         assert build_parser().parse_args([]).func is cmd_tray
+
+
+class TestDefaultConfig:
+    """Elso inditas: hova kerul az alapertelmezett config?"""
+
+    @pytest.fixture
+    def folders(self, tmp_path, monkeypatch):
+        from refreshswitcher import paths
+
+        monkeypatch.delenv("REFRESHSWITCHER_CONFIG", raising=False)
+        monkeypatch.setattr(paths, "app_dir", lambda: tmp_path / "program")
+        monkeypatch.setattr(paths, "user_data_dir", lambda: tmp_path / "felhasznalo")
+        return tmp_path / "program", tmp_path / "felhasznalo"
+
+    def test_next_to_the_program(self, folders):
+        from refreshswitcher.cli import _prepare_config
+
+        program, _ = folders
+        program.mkdir()
+        assert _prepare_config(None) == program / "config.json"
+        assert (program / "config.json").is_file()
+
+    def test_in_the_user_folder_when_the_program_folder_is_read_only(self, folders):
+        """Korabban ilyenkor nem keszult config, es az ikon vegleg piros maradt."""
+        from refreshswitcher.cli import _prepare_config
+        from refreshswitcher.config import Config
+        from refreshswitcher.paths import config_path
+
+        program, user = folders
+        program.write_text("itt nem lehet mappa", encoding="utf-8")
+        assert _prepare_config(None) == user / "config.json"
+        Config.load(user / "config.json")
+        assert config_path() == user / "config.json", "a kovetkezo indulas is ezt talalja meg"
+
+    def test_an_explicit_path_is_never_replaced(self, folders, tmp_path):
+        from refreshswitcher.cli import _prepare_config
+
+        folders[0].write_text("", encoding="utf-8")
+        requested = folders[0] / "sajat.json"  # nem hozhato letre
+        assert _prepare_config(requested) == requested
+
+
+class TestTaskCommands:
+    """Az ``install`` / ``remove`` / ``start`` / ``stop`` parancsok kilepesi kodja es uzenete."""
+
+    @pytest.fixture
+    def scheduler(self, monkeypatch):
+        """A muveletek naplozzak magukat; az eredmenyuk tesztenkent felulirhato."""
+        from refreshswitcher import scheduler
+
+        class _Recorder:
+            def __init__(self):
+                self.calls: list[str] = []
+
+            def set(self, name, returncode=0, stdout="", stderr=""):
+                def _operation(**_kwargs):
+                    self.calls.append(name)
+                    return scheduler.CommandResult(returncode, stdout, stderr)
+
+                monkeypatch.setattr(scheduler, name, _operation)
+
+        recorder = _Recorder()
+        for name in ("install", "remove", "start", "query"):
+            recorder.set(name)
+        recorder.set("stop", stdout="Nem futott peldany.")
+        return recorder
+
+    def test_install_replaces_the_running_instance(self, scheduler, capsys):
+        from refreshswitcher.cli import main
+
+        assert main(["install"]) == 0
+        assert scheduler.calls == ["install", "stop", "start"]
+        assert "A program fut." in capsys.readouterr().out
+
+    def test_install_does_not_claim_success_while_the_old_instance_runs(self, scheduler, capsys):
+        """A regi peldany mellett az uj azonnal kilepne, a telepito megis KESZ-t irt."""
+        from refreshswitcher.cli import main
+
+        scheduler.set("stop", returncode=5, stderr="A futo peldany rendszergazdai joggal fut.")
+        assert main(["install"]) == 1
+        assert "start" not in scheduler.calls
+        err = capsys.readouterr().err
+        assert "rendszergazdai parancssor" in err
+        assert "meg a regi peldany fut" in err
+
+    def test_failed_start_points_to_the_log(self, scheduler, capsys):
+        from refreshswitcher.cli import main
+
+        scheduler.set("start", returncode=1, stderr="a program azonnal kilepett")
+        assert main(["install"]) == 1
+        captured = capsys.readouterr()
+        assert "A program fut." not in captured.out
+        assert "app.log" in captured.err
+
+    def test_failed_install_stops_there(self, scheduler, capsys):
+        from refreshswitcher.cli import main
+
+        scheduler.set("install", returncode=1, stderr="ERROR: Access is denied.")
+        assert main(["install"]) == 1
+        assert scheduler.calls == ["install"], "a futo peldanyt ilyenkor nem allitjuk le"
+        assert "rendszergazdai parancssor" in capsys.readouterr().err
+
+    def test_remove_stops_and_deletes(self, scheduler, capsys):
+        from refreshswitcher.cli import main
+
+        assert main(["remove"]) == 0
+        assert scheduler.calls == ["stop", "query", "remove"]
+        assert "torolve" in capsys.readouterr().out
+
+    def test_remove_without_an_installed_task_is_not_an_error(self, scheduler, capsys):
+        from refreshswitcher.cli import main
+
+        scheduler.set("query", returncode=1, stderr="ERROR: The system cannot find the file specified.")
+        assert main(["remove"]) == 0
+        assert "remove" not in scheduler.calls
+        assert "nem volt telepitve" in capsys.readouterr().out
+
+    def test_remove_deletes_the_task_even_if_the_program_cannot_be_stopped(self, scheduler):
+        from refreshswitcher.cli import main
+
+        scheduler.set("stop", returncode=1, stderr="nem reagal")
+        assert main(["remove"]) == 1, "a hibat jeleznie kell"
+        assert "remove" in scheduler.calls, "de a feladatnak el kell tunnie"
+
+    def test_exe_without_a_console_reports_in_the_log(self, scheduler, monkeypatch, isolated_logging):
+        """Az onallo exe ablakos program: a kiirt uzenet nyomtalanul elveszne."""
+        from refreshswitcher import cli
+
+        monkeypatch.setattr(cli.sys, "stdout", None)
+        monkeypatch.setattr(cli.sys, "stderr", None)
+        assert cli.main(["install"]) == 0
+        content = isolated_logging.current_log_file().read_text(encoding="utf-8")
+        assert "letrehozva" in content and "A program fut." in content
+
+    def test_stop_reports_what_happened(self, scheduler, capsys):
+        from refreshswitcher.cli import main
+
+        assert main(["stop"]) == 0
+        assert capsys.readouterr().out.strip() == "Nem futott peldany."
+
+    def test_task_status_shows_the_reason(self, scheduler, capsys):
+        from refreshswitcher.cli import main
+
+        scheduler.set("query", returncode=1, stderr="ERROR: Access is denied.")
+        assert main(["task-status"]) == 1
+        assert "Access is denied" in capsys.readouterr().out
+
+
+class TestConsoleRun:
+    """A ``run`` parancs: konzolos futtatas, szabalyos kilepessel."""
+
+    @pytest.fixture
+    def console(self, win32, displays, tmp_path, monkeypatch):
+        """Ritkan ellenorzo config es kezzel kivalthato leallitasi keres."""
+        from refreshswitcher import cli
+
+        monkeypatch.setattr(cli, "missing_packages", lambda required: [])
+        path = tmp_path / "config.json"
+        path.write_text(json.dumps({"default_refresh_rate": 240, "check_interval": 3600}), encoding="utf-8")
+
+        def _run(trigger):
+            """``trigger(on_stop)`` a figyeles indulasa utan, kulon szalon fut."""
+
+            class _Listener:
+                def __init__(self, on_stop):
+                    self._timer = threading.Timer(0.3, trigger, args=(on_stop,))
+
+                def start(self):
+                    self._timer.start()
+
+            monkeypatch.setattr(cli, "StopListener", _Listener)
+            return cli.main(["--config", str(path), "run"])
+
+        return _run
+
+    @pytest.fixture
+    def displays(self):
+        from tests.conftest import FakeDisplay
+
+        return [FakeDisplay(r"\\.\DISPLAY1", frequency=60)]
+
+    def test_stop_command_ends_it(self, console, displays):
+        started = time.monotonic()
+        assert console(lambda on_stop: on_stop()) == 0
+        assert time.monotonic() - started < 10, "nem varhatja ki az egyoras ellenorzesi idot"
+        assert displays[0].frequency == 240
+
+    def test_ctrl_c_ends_it(self, console, capsys):
+        """Windowson a foszal hosszu varakozasat a Ctrl+C nem szakitja meg."""
+        started = time.monotonic()
+        assert console(lambda on_stop: signal.raise_signal(signal.SIGINT)) == 0
+        assert time.monotonic() - started < 10
+        assert "Kilepes" in capsys.readouterr().out
 
 
 class TestCompatibilityShims:
@@ -219,6 +562,27 @@ class TestCompatibilityShims:
         monkeypatch.setattr(module, "main", lambda argv: seen.append(argv) or 0)
         assert module.run(["INSTALL"]) == 0
         assert seen == [["install"]]
+
+    @pytest.mark.parametrize(
+        ("arguments", "command"),
+        [([], "cmd_tray"), (["tray"], "cmd_tray"), (["install"], "cmd_install"), (["-c", "x"], "cmd_tray")],
+    )
+    def test_tray_starter_understands_every_command(self, monkeypatch, arguments, command):
+        """Az onallo exe is ez a szkript: az ``install`` parancsa korabban nema hiba volt."""
+        import runpy
+        import sys
+        from pathlib import Path
+
+        from refreshswitcher import cli
+
+        called: list[str] = []
+        monkeypatch.setattr(cli, command, lambda args: called.append(command) or 0)
+        path = Path(__file__).resolve().parent.parent / "tray.py"
+        monkeypatch.setattr(sys, "argv", [str(path), *arguments])
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(str(path), run_name="__main__")
+        assert exc.value.code == 0
+        assert called == [command]
 
     def test_every_shim_exposes_the_cli_entry_point(self):
         for name in ("tray.py", "install_task.py", "refresh_switcher.py"):
