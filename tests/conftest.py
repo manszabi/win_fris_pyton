@@ -4,9 +4,26 @@ from __future__ import annotations
 
 import sys
 import types
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def own_kernel_objects(monkeypatch):
+    """Minden teszt sajat mutexet es leallito esemenyt hasznal.
+
+    A valodi nevekkel a tesztek a fejleszto gepen epp futo programmal
+    talalkoznanak: elbuknanak miatta (a mutex foglalt), vagy leallitanak.
+    """
+    from refreshswitcher import single_instance, stopsignal
+
+    unique = uuid.uuid4().hex
+    monkeypatch.setattr(single_instance, "MUTEX_NAME", rf"Local\RefreshSwitcher-teszt-{unique}-singleton")
+    monkeypatch.setattr(stopsignal, "STOP_EVENT_NAME", rf"Local\RefreshSwitcher-teszt-{unique}-stop")
+
 
 # --- hamis Win32 reteg ------------------------------------------------------
 
@@ -47,6 +64,10 @@ class FakeDisplay:
     mirroring: bool = False
     #: Ezeket a frekvenciakat a "driver" visszautasitja a CDS_TEST fazisban.
     reject: set[int] = field(default_factory=set)
+    #: Beallitott -> visszajelentett frekvencia (pl. 60 -> 59, ami 59,94 Hz).
+    reports_as: dict[int, int] = field(default_factory=dict)
+    #: A driver elfogadja a valtast, de a kijelzo a regi modjan marad.
+    stuck: bool = False
 
     @property
     def state_flags(self) -> int:
@@ -64,7 +85,12 @@ class FakeWin32Api:
     def __init__(self, displays: list[FakeDisplay]):
         self.displays = displays
         self.change_calls: list[tuple[str | None, int, int]] = []
+        #: A tenyleges (nem CDS_TEST) modvaltasok szama.
+        self.mode_changes = 0
         self.enum_settings_calls = 0
+        #: Minden modvaltas utan meghivodik -- mint a WM_DISPLAYCHANGE, vagy egy
+        #: jatek, ami visszaallitja a sajat frekvenciajat.
+        self.on_change: Callable[[FakeDisplay], None] | None = None
 
     def _find(self, device_name):
         if device_name is None:
@@ -103,7 +129,11 @@ class FakeWin32Api:
             return -2  # DISP_CHANGE_BADMODE
         if flags & 0x2:  # CDS_TEST
             return 0
-        display.frequency = devmode.DisplayFrequency
+        self.mode_changes += 1
+        if not display.stuck:
+            display.frequency = display.reports_as.get(devmode.DisplayFrequency, devmode.DisplayFrequency)
+        if self.on_change is not None:
+            self.on_change(display)
         return 0
 
 
@@ -140,40 +170,22 @@ def win32(displays, monkeypatch):
         sys.modules.pop(name, None)
 
 
-class FakeProcess:
-    """A ``psutil.Process`` hasznalt reszenek szimulacioja.
-
-    A nevet -- ahogy a psutil is -- kulon lekerdezes adja vissza, nem a
-    ``process_iter`` altal feltoltott ``info`` szotar; a hivasokat szamoljuk,
-    igy tesztelheto, hogy a nev-gyorsitotar tenyleg mukodik.
-    """
-
-    def __init__(self, pid, name, started=0.0, name_calls=None):
-        self.pid = pid
-        self._name = name
-        self._name_calls = name_calls if name_calls is not None else []
-        self.info = {"pid": pid, "create_time": started}
-
-    def name(self):
-        self._name_calls.append(self.pid)
-        return self._name
-
-
-def fake_process_iter(entries, name_calls):
-    """``psutil.process_iter`` helyettesitese ``(pid, nev, inditasi ido)`` listabol."""
-
-    def _iter(attrs=None):
-        return [FakeProcess(pid, name, started, name_calls) for pid, name, started in entries]
-
-    return _iter
-
-
 @pytest.fixture
 def fake_processes(monkeypatch):
-    """Beallithato ``(pid, nev, inditasi ido)`` lista a ``games`` modulhoz."""
+    """A futo processzek beallithato ``(pid, nev, inditasi ido)`` listaja.
+
+    Az inditasi ido ``None``, ha nincs jogosultsagunk lekerdezni.
+    """
     import refreshswitcher.games as games_module
 
-    games_module.reset_name_cache()
-    entries: list[tuple[int, str, float]] = []
-    monkeypatch.setattr(games_module.psutil, "process_iter", fake_process_iter(entries, []))
+    entries: list[tuple[int, str, float | None]] = []
+
+    def _start_time(pid: int) -> float | None:
+        for entry_pid, _name, started in entries:
+            if entry_pid == pid:
+                return games_module._UNKNOWN_START if started is None else started
+        return None  # idokozben kilepett
+
+    monkeypatch.setattr(games_module, "list_processes", lambda: [(pid, name) for pid, name, _ in entries])
+    monkeypatch.setattr(games_module, "process_start_time", _start_time)
     return entries

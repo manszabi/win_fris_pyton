@@ -22,6 +22,12 @@ Javitasok a korabbi valtozathoz kepest:
   pedig lathatatlanul tovabb fut.
 * A ``pystray`` uzenethurokja **nem nemulhat el eszrevetlenul**: ha vegzetes
   hiba miatt leall, azt naplozzuk, es ujraepitjuk az ikont.
+* **Idonkent ellenorizzuk, hogy az ikon tenyleg kint van-e** (``iconcheck.py``).
+  Bejelentkezeskor az Explorer gyakran meg nem fogadja az ikont, es egy
+  sikertelen frissites is leveheti a talcarol: eddig ilyenkor a program a
+  kovetkezo inditasig lathatatlanul futott.
+* Kilepes a menun kivul is szabalyos: a ``stop`` parancs jelzesere es
+  **kijelentkezeskor** ugyanugy lefut a frekvencia-visszaallitas.
 """
 
 from __future__ import annotations
@@ -31,18 +37,19 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pystray
 from PIL import Image, ImageDraw, ImageFont
 
 from . import syswake
-from .config import ConfigWatcher
+from .config import ConfigWatcher, write_default_config
 from .dpi import enable_dpi_awareness, small_icon_size
+from .iconcheck import is_on_tray
 from .logging_setup import current_log_file
 from .paths import config_path
-from .switcher import RefreshSwitcher, SwitcherState
+from .stopsignal import StopListener
+from .switcher import SHUTDOWN_TIMEOUT, RefreshSwitcher, SwitcherState
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +62,9 @@ COLOR_ERROR = (176, 32, 32, 255)
 
 #: Ennyiszeres felbontason rajzolunk, majd LANCZOS-szal kicsinyitunk.
 SUPERSAMPLE = 8
-#: A munkaszalra varakozas felso hatara kilepeskor (masodperc).
-SHUTDOWN_TIMEOUT = 8.0
+#: Kijelentkezeskor ennyi masodpercig varunk a frekvencia visszaallitasara. A
+#: Windows 5 masodperc utan mar erovel zarja be a programot.
+SESSION_END_TIMEOUT = 3.0
 
 #: A ``NOTIFYICONDATAW.szTip`` mezo 128 karakteres, a lezaro nullaval egyutt --
 #: ennel hosszabb tooltipet a pystray ``ValueError``-ral utasit vissza.
@@ -67,6 +75,10 @@ MENU_TEXT_LIMIT = 64
 MAX_ICON_RESTARTS = 3
 #: Varakozas ket ujraepites kozott (masodperc).
 ICON_RESTART_DELAY = 2.0
+#: Ennyi masodperc mulva nezzuk meg eloszor, hogy az ikon tenyleg kint van-e...
+ICON_CHECK_FIRST = 3.0
+#: ...majd egyre ritkabban, vegul ennyi masodpercenkent.
+ICON_CHECK_MAX = 60.0
 
 #: A ket PIL betutipus-osztaly; az ImageDraw.text() mindkettot elfogadja.
 AnyFont = ImageFont.ImageFont | ImageFont.FreeTypeFont
@@ -125,10 +137,14 @@ def render_icon(text: str, background: tuple[int, int, int, int], size: int) -> 
 
 
 def _open_in_explorer(path: Path) -> None:
-    """Megnyitja a fajlt a rendszer alapertelmezett alkalmazasaval."""
+    """Megnyitja a fajlt a hozza rendelt alkalmazassal, vegso esetben a Jegyzettombbel."""
     try:
         if sys.platform == "win32":
-            os.startfile(path)  # type: ignore[attr-defined] # noqa: S606
+            try:
+                os.startfile(path)  # type: ignore[attr-defined] # noqa: S606
+            except OSError:
+                # Friss Windowson a .json-hoz es a .log-hoz nem tartozik program.
+                subprocess.Popen(["notepad.exe", str(path)])  # noqa: S603, S607
         else:  # pragma: no cover - csak fejlesztoi kornyezetben fut
             # Fix parancs, nem felhasznaloi bemenet; a PATH feloldasa itt szandekos.
             subprocess.Popen(["xdg-open", str(path)])  # noqa: S603, S607
@@ -146,8 +162,15 @@ class TrayApp:
         self._worker: threading.Thread | None = None
         self._state: SwitcherState | None = None
         self._icon_cache: dict[tuple[str, tuple[int, int, int, int], int], Image.Image] = {}
-        #: Igaz, ha a felhasznalo kert kilepest -- csak igy szabad kilepni.
-        self._quit_requested = False
+        #: Jelzett, ha kilepest kertek -- csak igy szabad kilepni.
+        self._quit = threading.Event()
+        #: Az ikont a munkaszal, az uzenethurok es az ellenorzo szal is modositja.
+        #: A sajat modvaltasunk epp egyszerre inditja az elso kettot.
+        self._ui_lock = threading.RLock()
+        #: Igaz, ha az ikonnak a talcan a helye (felallt, es nem mi vettuk le).
+        self._icon_expected = False
+        #: Igaz, ha mar jeleztuk a naploban, hogy az ikon eltunt.
+        self._icon_missing = False
 
     # -- megjelenites ------------------------------------------------------
 
@@ -217,15 +240,16 @@ class TrayApp:
         icon = self._icon
         if icon is None or not getattr(icon, "visible", False):
             return
-        try:
-            icon.icon = self._icon_for(state)
-            icon.title = self._tooltip_for(state)
-            icon.update_menu()
-        except Exception:  # a UI hibaja nem allithatja meg a switchert
-            logger.warning("Nem sikerult frissiteni a tray ikont.", exc_info=True)
-            self._restore_icon(icon)
+        with self._ui_lock:
+            try:
+                icon.icon = self._icon_for(state)
+                icon.title = self._tooltip_for(state)
+                icon.update_menu()
+            except Exception:  # a UI hibaja nem allithatja meg a switchert
+                logger.warning("Nem sikerult frissiteni a tray ikont.", exc_info=True)
+                self._restore_icon(icon)
 
-    def _restore_icon(self, icon: pystray.Icon) -> None:
+    def _restore_icon(self, icon: pystray.Icon, *, failure_level: int = logging.WARNING) -> None:
         """Ujra kiteszi az ikont egy sikertelen frissites utan.
 
         A pystray a cimet az ervenyesites *elott* tarolja el, ezert egy hibas
@@ -238,9 +262,38 @@ class TrayApp:
             icon.visible = False
             icon.visible = True
         except Exception:
-            logger.warning("Nem sikerult ujra kitenni a tray ikont.", exc_info=True)
+            # Nem vegleges: az ellenorzo szal kesobb ujra megprobalja.
+            logger.log(failure_level, "Nem sikerult ujra kitenni a tray ikont.", exc_info=True)
+
+    def _guard_icon(self) -> None:
+        """Ellenorzo szal: ha az ikon nincs a talcan, ujra kiteszi."""
+        delay = ICON_CHECK_FIRST
+        while not self._quit.wait(delay):
+            self._check_icon()
+            delay = min(delay * 2, ICON_CHECK_MAX)
+
+    def _check_icon(self) -> None:
+        with self._ui_lock:
+            icon = self._icon
+            if icon is None or not self._icon_expected or self._quit.is_set():
+                return
+            if icon.visible and is_on_tray(icon) is not False:
+                if self._icon_missing:
+                    self._icon_missing = False
+                    logger.warning("A tray ikon ujra a talcan van.")
+                return
+            # Tartos hiba eseten csak az elso alkalom keruljon a naploba.
+            level = logging.DEBUG if self._icon_missing else logging.WARNING
+            self._icon_missing = True
+            logger.log(level, "A tray ikon nincs a talcan; ujra kiteszem.")
+            self._restore_icon(icon, failure_level=level)
+            state = self._state
+        if state is not None:
+            self._on_state(state)
 
     def _on_open_config(self, _icon: object = None, _item: object = None) -> None:
+        # Ha kozben toroltek, egy ures helyett az alapertelmezett nyiljon meg.
+        write_default_config(self._watcher.path)
         _open_in_explorer(self._watcher.path)
 
     def _on_open_log(self, _icon: object = None, _item: object = None) -> None:
@@ -253,17 +306,50 @@ class TrayApp:
 
     def _on_quit(self, icon: pystray.Icon, _item: object = None) -> None:
         logger.info("Kilepes a tray menubol.")
-        self._quit_requested = True
+        self._close(icon)
+
+    def request_quit(self) -> None:
+        """Szabalyos kilepes barmelyik szalrol (a ``stop`` parancs jelzesere)."""
+        logger.warning("Leallitasi keres erkezett, a program kilep.")
+        self._close(self._icon)
+
+    def _close(self, icon: pystray.Icon | None) -> None:
+        self._quit.set()
         self._switcher.stop()
-        icon.visible = False
+        if icon is None:
+            return  # epp nincs ikon (ujraepites kozben): a fociklus latja a jelzest
+        with self._ui_lock:
+            self._icon_expected = False
+            icon.visible = False
         icon.stop()
 
+    def _on_session_end(self) -> None:
+        """Kijelentkezes: a visszateres utan a Windows barmikor leallithatja a programot."""
+        self._quit.set()
+        self._switcher.stop()
+        worker = self._worker
+        if worker is not None:
+            worker.join(timeout=SESSION_END_TIMEOUT)
+        icon = self._icon
+        if icon is not None:
+            icon.stop()
+
     def _setup(self, icon: pystray.Icon) -> None:
-        """A pystray hivja, amint az ikon lathato -- itt indul a munkaszal."""
-        icon.visible = True
-        # Alvas/ebredes es kijelzovaltas eszlelese: ehhez kell a mar felallt
-        # ablak, ezert csak most iratkozunk fel.
-        syswake.attach(icon, self._switcher.wake)
+        """A pystray hivja, amint az ablak felallt -- itt indul a munkaszal."""
+        # Alvas/ebredes, kijelzovaltas es kijelentkezes eszlelese: ehhez kell a
+        # mar felallt ablak, ezert csak most iratkozunk fel.
+        syswake.attach(icon, self._switcher.wake, on_session_end=self._on_session_end, ui_lock=self._ui_lock)
+        with self._ui_lock:
+            if self._quit.is_set():
+                icon.stop()  # a kilepesi keres megelozte az ikont
+                return
+            self._icon_expected = True
+            try:
+                icon.visible = True
+            except Exception:
+                # A frekvenciavaltas ikon nelkul is mukodik; az ellenorzo szal
+                # kesobb ujra megprobalja kitenni.
+                logger.warning("Nem sikerult kitenni a tray ikont.", exc_info=True)
         # Az ikon ujraepitesekor a munkaszal mar fut: nem inditunk masodikat.
         worker = self._worker
         if worker is not None and worker.is_alive():
@@ -272,6 +358,7 @@ class TrayApp:
                 # Az ujraepitett ikon azonnal a valos allapotot mutassa.
                 self._on_state(state)
             return
+        threading.Thread(target=self._guard_icon, name="tray-guard", daemon=True).start()
         worker = threading.Thread(
             target=self._switcher.run,
             name="refresh-switcher",
@@ -299,9 +386,10 @@ class TrayApp:
 
     def run(self) -> int:
         enable_dpi_awareness()
+        StopListener(self.request_quit).start()
         try:
             for attempt in range(1 + MAX_ICON_RESTARTS):
-                if self._run_icon():
+                if self._quit.is_set() or self._run_icon():
                     return 0
                 if attempt == MAX_ICON_RESTARTS:
                     break
@@ -313,7 +401,7 @@ class TrayApp:
                     attempt + 1,
                     MAX_ICON_RESTARTS,
                 )
-                time.sleep(ICON_RESTART_DELAY)
+                self._quit.wait(ICON_RESTART_DELAY)
             logger.error("A tray ikont nem sikerult ujraepiteni; a program kilep.")
             return 1
         finally:
@@ -340,10 +428,11 @@ class TrayApp:
             return False
         finally:
             self._icon = None
-        return self._quit_requested
+            self._icon_expected = False
+        return self._quit.is_set()
 
     def _shutdown(self) -> None:
-        self._quit_requested = True
+        self._quit.set()
         self._switcher.stop()
         worker = self._worker
         if worker is not None and worker.is_alive():

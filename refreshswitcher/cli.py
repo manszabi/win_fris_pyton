@@ -6,15 +6,17 @@ import argparse
 import importlib
 import logging
 import sys
+import threading
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import __version__
 from .config import Config, ConfigError, ConfigWatcher, write_default_config
-from .logging_setup import setup_logging
-from .paths import config_path
+from .logging_setup import current_log_file, setup_logging
+from .paths import config_path, fallback_config_path
 from .single_instance import SingleInstance
+from .stopsignal import StopListener
 
 if TYPE_CHECKING:
     from .scheduler import CommandResult
@@ -101,6 +103,19 @@ def describe_interpreter() -> str:
     return f"{sys.executable}{suffix}"
 
 
+def _prepare_config(requested: Path | None) -> Path:
+    """A hasznalando config.json; ha meg nincs, letrehozza az alapertelmezettet.
+
+    Ha a program mappaja nem irhato (pl. ``C:\\Program Files``), a felhasznalo
+    sajat mappajaba keszul -- ugyanoda, ahova ilyenkor a naplo is kerul.
+    """
+    path = requested or config_path()
+    if path.is_file() or write_default_config(path) or requested is not None:
+        return path
+    fallback = fallback_config_path()
+    return fallback if write_default_config(fallback) else path
+
+
 def _load_config(path: Path) -> Config | None:
     try:
         return Config.load(path)
@@ -116,10 +131,9 @@ def cmd_tray(args: argparse.Namespace) -> int:
     # A naplozas MINDEN mas elott indul. pythonw.exe alatt nincs konzol, ezert
     # az ezt megelozoen keletkezo hiba nyomtalanul elveszne -- pontosan ez adta
     # a "duplan kattintottam, nem tortent semmi" tunetet.
-    config_file = args.config or config_path()
     setup_logging(logging.WARNING, console=args.verbose)
     # A naplozas utan: igy a "config letrehozva" uzenet is a naploba kerul.
-    write_default_config(config_file)
+    config_file = _prepare_config(args.config)
 
     code = _report_missing({**_RUNTIME_PACKAGES, **_TRAY_PACKAGES})
     if code is not None:
@@ -151,7 +165,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if code is not None:
         return code
 
-    from .switcher import RefreshSwitcher
+    from .switcher import SHUTDOWN_TIMEOUT, RefreshSwitcher
 
     config_file = args.config or config_path()
     config = _load_config(config_file)
@@ -168,12 +182,20 @@ def cmd_run(args: argparse.Namespace) -> int:
         switcher = RefreshSwitcher(
             ConfigWatcher(config_file, fallback=config), follow_log_level=not args.verbose
         )
+        StopListener(switcher.stop).start()
         print(f"Figyeles indul. Config: {config_file}  (Ctrl+C a kilepeshez)")
+        # Kulon szalon fut: Windowson a foszal varakozasat a Ctrl+C nem szakitja
+        # meg, igy a kilepes akar egy teljes check_interval-ig varatna magara.
+        worker = threading.Thread(target=switcher.run, name="refresh-switcher", daemon=True)
+        worker.start()
         try:
-            switcher.run()
+            while worker.is_alive():
+                worker.join(0.5)
         except KeyboardInterrupt:
             print("\nKilepes...")
+        finally:
             switcher.stop()
+            worker.join(SHUTDOWN_TIMEOUT)
         return 0
 
 
@@ -243,19 +265,30 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
-def _report(result: CommandResult, success: str) -> int:
-    """Egysegesen kiirja egy schtasks/powershell muvelet eredmenyet."""
+def _say(message: str, *, error: bool = False) -> None:
+    """Uzenet a konzolra; az onallo exe-nek nincs konzolja, ott a naploba kerul."""
+    stream = sys.stderr if error else sys.stdout
+    if stream is None:
+        logger.log(logging.ERROR if error else logging.INFO, "%s", message)
+    else:
+        print(message, file=stream)
+
+
+def _report(result: CommandResult, success: str | None = None) -> int:
+    """Egysegesen kiirja egy muvelet eredmenyet.
+
+    ``success`` nelkul a muvelet sajat uzenete jelenik meg (pl. a leallitasnal:
+    "Nem futott peldany.").
+    """
     if result.ok:
-        print(success)
-        if result.stdout.strip():
-            print(result.stdout.strip())
+        _say(success or result.stdout.strip())
         return 0
-    print(f"HIBA: {result.message}", file=sys.stderr)
+    _say(f"HIBA: {result.message}", error=True)
     if result.access_denied:
-        print(
+        _say(
             "Ehhez a muvelethez rendszergazdai parancssor szukseges "
             "(jobb klikk -> 'Futtatas rendszergazdakent').",
-            file=sys.stderr,
+            error=True,
         )
     return 1
 
@@ -268,35 +301,50 @@ def cmd_install(args: argparse.Namespace) -> int:
     code = _report(result, f"A(z) '{scheduler.TASK_NAME}' feladat letrehozva.")
     if code != 0:
         return code
-    print("A program minden bejelentkezeskor automatikusan elindul.")
-    print()
+    _say("A program minden bejelentkezeskor automatikusan elindul.")
     # Ujratelepiteskor (pl. csomagfrissites utan) a regi peldany meg futhat, es
     # az uj -- az egypeldany-vedelem miatt -- azonnal kilepne. Elobb leallitjuk.
-    stopped = scheduler.stop()
-    if stopped.ok and stopped.stdout.strip():
-        print(stopped.stdout.strip())
-    return _report(scheduler.start(), "Azonnali inditas kesz.")
+    code = _report(scheduler.stop())
+    if code != 0:
+        _say("A feladat elkeszult, de meg a regi peldany fut.", error=True)
+        return code
+    return _start()
+
+
+def _start() -> int:
+    """Inditas; ha nem sikerul, megmutatja, hol erdemes keresni az okat."""
+    from . import scheduler
+
+    code = _report(scheduler.start(), "A program fut.")
+    log_file = current_log_file()
+    if code != 0 and log_file is not None:
+        _say(f"Az ok a naploban lehet: {log_file}", error=True)
+    return code
 
 
 def cmd_remove(_args: argparse.Namespace) -> int:
     from . import scheduler
 
     setup_logging(logging.INFO, console=True)
-    return _report(scheduler.remove(), f"A(z) '{scheduler.TASK_NAME}' feladat torolve.")
+    # A sikertelen leallitas nem ok arra, hogy a feladat megmaradjon.
+    stop_code = _report(scheduler.stop())
+    task = scheduler.query()
+    if not task.ok and not task.access_denied:
+        _say(f"A(z) '{scheduler.TASK_NAME}' feladat nem volt telepitve.")
+        return stop_code
+    return _report(scheduler.remove(), f"A(z) '{scheduler.TASK_NAME}' feladat torolve.") or stop_code
 
 
 def cmd_start(_args: argparse.Namespace) -> int:
-    from . import scheduler
-
     setup_logging(logging.INFO, console=True)
-    return _report(scheduler.start(), "Elinditva.")
+    return _start()
 
 
 def cmd_stop(_args: argparse.Namespace) -> int:
     from . import scheduler
 
     setup_logging(logging.INFO, console=True)
-    return _report(scheduler.stop(), "Leallitva.")
+    return _report(scheduler.stop())
 
 
 def cmd_task_status(_args: argparse.Namespace) -> int:
@@ -304,7 +352,8 @@ def cmd_task_status(_args: argparse.Namespace) -> int:
 
     result = scheduler.query()
     if not result.ok:
-        print(f"A(z) '{scheduler.TASK_NAME}' feladat nincs telepitve.")
+        print(f"A(z) '{scheduler.TASK_NAME}' feladat nincs telepitve, vagy nem kerdezheto le:")
+        print(f"  {result.message}")
         return 1
     print(result.stdout.strip())
     return 0
@@ -339,7 +388,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("remove", help="Automatikus inditas kikapcsolasa.").set_defaults(func=cmd_remove)
     sub.add_parser("start", help="A hattermuvelet inditasa.").set_defaults(func=cmd_start)
     sub.add_parser("stop", help="A futo peldanyok leallitasa.").set_defaults(func=cmd_stop)
-    sub.add_parser("task-status", help="A utemezett feladat allapota.").set_defaults(func=cmd_task_status)
+    sub.add_parser("task-status", help="Az utemezett feladat allapota.").set_defaults(func=cmd_task_status)
 
     parser.set_defaults(func=cmd_tray)
     return parser

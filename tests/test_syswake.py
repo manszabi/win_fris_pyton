@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import logging
 
+import pytest
+
 from refreshswitcher import syswake
 
 
@@ -83,3 +85,65 @@ def test_a_failing_callback_does_not_break_the_message_loop(caplog):
     with caplog.at_level(logging.WARNING, logger="refreshswitcher.syswake"):
         assert icon._message_handlers[syswake.WM_POWERBROADCAST](syswake.PBT_APMRESUMEAUTOMATIC, 0) == 1
     assert any("nem sikerult" in record.message.lower() for record in caplog.records)
+
+
+# --- kijelentkezes es leallitas ---------------------------------------------------
+
+
+def test_logoff_is_allowed():
+    """A pystray minden ismeretlen uzenetre 0-t felel: a Windowsnak ez "ne allj le"."""
+    icon = _FakeIcon()
+    syswake.attach(icon, lambda reason: None)
+    assert icon._message_handlers[syswake.WM_QUERYENDSESSION](0, 0) == 1
+
+
+def test_session_end_runs_the_cleanup(caplog):
+    ended: list[bool] = []
+    icon = _FakeIcon()
+    syswake.attach(icon, lambda reason: None, on_session_end=lambda: ended.append(True))
+    with caplog.at_level(logging.WARNING, logger="refreshswitcher.syswake"):
+        assert icon._message_handlers[syswake.WM_ENDSESSION](1, 0) == 0
+    assert ended == [True]
+    assert any("munkamenet" in record.message for record in caplog.records)
+
+
+def test_cancelled_logoff_keeps_the_program_running():
+    """Egy masik program megakadalyozta a leallitast: ``wparam`` ilyenkor 0."""
+    ended: list[bool] = []
+    icon = _FakeIcon()
+    syswake.attach(icon, lambda reason: None, on_session_end=lambda: ended.append(True))
+    icon._message_handlers[syswake.WM_ENDSESSION](0, 0)
+    assert ended == []
+
+
+# --- az ikon es a munkaszal egyutt --------------------------------------------------
+
+
+def test_pystray_handler_runs_under_the_lock():
+    """A sajat modvaltasunk utan a pystray es a munkaszal egyszerre nyul az ikonhoz."""
+    events: list[str] = []
+
+    class _Lock:
+        def __enter__(self):
+            events.append("zar")
+
+        def __exit__(self, *_exc):
+            events.append("nyit")
+
+    icon = _FakeIcon({syswake.WM_DISPLAYCHANGE: lambda w, lp: events.append("pystray")})
+    syswake.attach(icon, lambda reason: events.append("ebresztes"), ui_lock=_Lock())
+    icon._message_handlers[syswake.WM_DISPLAYCHANGE](0, 0)
+    assert events == ["zar", "pystray", "nyit", "ebresztes"]
+
+
+def test_icon_error_does_not_swallow_the_wake_up():
+    woken: list[str] = []
+
+    def _fail(_wparam, _lparam):
+        raise OSError("nem irhato az ideiglenes .ico")
+
+    icon = _FakeIcon({syswake.WM_DISPLAYCHANGE: _fail})
+    syswake.attach(icon, woken.append)
+    with pytest.raises(OSError):
+        icon._message_handlers[syswake.WM_DISPLAYCHANGE](0, 0)
+    assert woken == ["kijelzovaltas"]

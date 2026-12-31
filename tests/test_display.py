@@ -117,3 +117,49 @@ def test_enumeration_is_bounded(win32, monkeypatch):
         )(),
     )
     assert len(display_module.enumerate_monitors()) == display_module.MAX_ADAPTERS
+
+
+@pytest.mark.parametrize(
+    ("desired", "supported", "expected"),
+    [
+        (120, (60, 120, 240), 120),
+        (240, (60, 120, 239), 239),  # 239,76 Hz
+        (60, (59,), 59),  # 59,94 Hz
+        (60, (59, 60), 60),  # a pontos egyezes az elso
+        (143, (120, 144), 144),
+        (144, (143, 145), 143),  # a lefele kerekitett az elso
+        (240, (60, 120, 238), None),
+        (240, (60, 120, 242), None),
+        (240, (), 240),  # nincs modlista: majd a CDS_TEST eldonti
+    ],
+)
+def test_nearest_rate(win32, desired, supported, expected):
+    from refreshswitcher.display import nearest_rate
+
+    assert nearest_rate(desired, supported) == expected
+
+
+def test_orientation_of_a_portrait_monitor_is_kept(win32, monkeypatch):
+    """Allo monitoron az elforgatas nelkul a driver elutasithatja a modot."""
+    from refreshswitcher import display as display_module
+
+    sent: list[int] = []
+    original_enum, original_change = win32.EnumDisplaySettings, win32.ChangeDisplaySettingsEx
+
+    def _enum(device, index):
+        mode = original_enum(device, index)
+        mode.Fields = display_module.DM_DISPLAYORIENTATION | 0x4  # a tobbi jelzo nem kell
+        return mode
+
+    def _change(device, mode, flags):
+        sent.append(mode.Fields)
+        return original_change(device, mode, flags)
+
+    monkeypatch.setattr(win32, "EnumDisplaySettings", _enum)
+    monkeypatch.setattr(win32, "ChangeDisplaySettingsEx", _change)
+    monkeypatch.setattr(display_module.win32api, "EnumDisplaySettings", _enum, raising=False)
+    monkeypatch.setattr(display_module.win32api, "ChangeDisplaySettingsEx", _change, raising=False)
+    assert display_module.set_refresh_rate(r"\\.\DISPLAY1", 240)
+    assert sent
+    assert all(fields & display_module.DM_DISPLAYORIENTATION for fields in sent)
+    assert not any(fields & 0x4 for fields in sent)

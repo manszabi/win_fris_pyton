@@ -94,6 +94,23 @@ def _normalise_process_name(name: str) -> str:
     return lowered
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Hibat ad, ha egy kulcs ketszer szerepel, eltero ertekkel.
+
+    A JSON megengedi az ismetlest, es a Python csendben az utolsot tartja meg:
+    egy bemasolt, de at nem nevezett jatek-sor igy nyomtalanul felulirna az
+    eredetit.
+    """
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result and result[key] != value:
+            raise ConfigError(
+                f"A(z) {key!r} tobbszor szerepel a fajlban, eltero ertekkel ({result[key]!r} es {value!r})."
+            )
+        result[key] = value
+    return result
+
+
 def _as_int(value: Any, key: str) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"A '{key}' erteknek szamnak kell lennie, kapott: {value!r}")
@@ -167,12 +184,13 @@ class Config:
         interval_raw = raw.get("check_interval", 5.0)
         if isinstance(interval_raw, bool) or not isinstance(interval_raw, (int, float)):
             raise ConfigError(f"A 'check_interval' erteknek szamnak kell lennie, kapott: {interval_raw!r}")
-        interval = float(interval_raw)
-        if not MIN_CHECK_INTERVAL <= interval <= MAX_CHECK_INTERVAL:
+        # Az atalakitas elott hasonlitunk: egy oriasi egesz szam nem fer float-ba.
+        if not MIN_CHECK_INTERVAL <= interval_raw <= MAX_CHECK_INTERVAL:
             raise ConfigError(
-                f"A 'check_interval' erteke {interval}s, ami a megengedett "
+                f"A 'check_interval' erteke {interval_raw}s, ami a megengedett "
                 f"{MIN_CHECK_INTERVAL}-{MAX_CHECK_INTERVAL}s tartomanyon kivul esik."
             )
+        interval = float(interval_raw)
 
         games_raw = raw.get("games", {})
         if not isinstance(games_raw, Mapping):
@@ -223,7 +241,9 @@ class Config:
         """Mar beolvasott fajltartalom validalasa (``path`` csak a hibauzenethez kell)."""
         try:
             # utf-8-sig: a Jegyzettomb BOM-mal menti az UTF-8 fajlokat.
-            raw = json.loads(data.decode("utf-8-sig"))
+            raw = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_keys)
+        except ConfigError:
+            raise
         except UnicodeDecodeError as exc:
             raise ConfigError(f"A(z) {path} fajl nem UTF-8 kodolasu: {exc}") from exc
         except json.JSONDecodeError as exc:
@@ -231,6 +251,9 @@ class Config:
                 f"Ervenytelen JSON a(z) {path} fajlban a(z) {exc.lineno}. sor {exc.colno}. "
                 f"oszlopanal: {exc.msg}"
             ) from exc
+        except (ValueError, RecursionError) as exc:
+            # Pl. tobb ezer jegyu szam, vagy vegtelenul egymasba agyazott lista.
+            raise ConfigError(f"A(z) {path} fajl nem dolgozhato fel: {exc}") from exc
 
         return cls.from_mapping(raw)
 

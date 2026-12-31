@@ -349,3 +349,255 @@ def test_long_error_does_not_knock_the_icon_off_the_tray(tray):
 
     icon.display_change()  # alvas/ebredes vagy sajat frekvenciavaltas
     assert icon.on_tray, "a hibauzenet miatt nem tunhet el a tray ikon"
+
+
+# --- az ikon tenyleg kint van-e? ------------------------------------------------
+
+
+class _TaskbarIcon:
+    """Ikon, aminek a talcara kerulese kulon beallithato."""
+
+    def __init__(self) -> None:
+        self._visible = False
+        self.title = ""
+        self.icon = None
+        self.on_taskbar = False
+        #: Az Explorer ennyi kiserletet utasit meg vissza (a pystray errol nem tud).
+        self.refusals = 0
+        #: Ennyi kiserlet kivetellel all meg (pl. nem irhato az ideiglenes .ico).
+        self.errors = 0
+        self.stopped = False
+        self._message_handlers: dict = {}
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    @visible.setter
+    def visible(self, value: bool) -> None:
+        if value == self._visible:
+            return
+        if value and self.errors:
+            self.errors -= 1
+            raise OSError("az ideiglenes .ico fajl nem irhato")
+        if value and self.refusals:
+            self.refusals -= 1
+        else:
+            self.on_taskbar = value
+        self._visible = value
+
+    def update_menu(self) -> None:
+        pass
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+@pytest.fixture
+def taskbar_icon(tray, monkeypatch):
+    """Futo tray, hamis talcaval; a munkaszal helyett ures fuggveny."""
+    import refreshswitcher.tray as tray_module
+
+    monkeypatch.setattr(tray_module, "is_on_tray", lambda icon: icon.on_taskbar)
+    monkeypatch.setattr(tray._switcher, "run", lambda: None)
+    icon = _TaskbarIcon()
+    tray._icon = icon
+    yield icon
+    tray._quit.set()  # az ellenorzo szal se maradjon meg
+
+
+def test_icon_refused_at_logon_appears_later(tray, taskbar_icon, monitor, caplog):
+    """Bejelentkezeskor az Explorer meg nem fogad ikont, a pystray viszont nem szol errol.
+
+    Ez a "bejelentkeztem, de nincs ott az ikon" eset: a program a kovetkezo
+    inditasig lathatatlanul futott.
+    """
+    from refreshswitcher.switcher import SwitcherState
+
+    taskbar_icon.refusals = 3
+    tray._setup(taskbar_icon)
+    assert taskbar_icon.visible and not taskbar_icon.on_taskbar, "a pystray szerint kint van"
+
+    tray._state = SwitcherState(144, None, monitor)
+    with caplog.at_level("WARNING", logger="refreshswitcher.tray"):
+        for _ in range(6):
+            tray._check_icon()
+    assert taskbar_icon.on_taskbar
+    assert "144 Hz" in taskbar_icon.title, "a visszatett ikon a valos allapotot mutassa"
+    messages = [record.message for record in caplog.records]
+    assert len(messages) == 2, f"egy eltunes, egy helyreallas: {messages}"
+
+
+def test_failed_restore_is_not_final(tray, taskbar_icon, monitor):
+    """Egy pillanatnyi hiba (pl. virusirto fogja az .ico-t) utan orokre eltunt az ikon."""
+    from refreshswitcher.switcher import SwitcherState
+
+    tray._setup(taskbar_icon)
+    taskbar_icon.update_menu = lambda: (_ for _ in ()).throw(OSError("foglalt fajl"))
+    taskbar_icon.errors = 1
+    tray._on_state(SwitcherState(120, None, monitor))
+    assert not taskbar_icon.visible
+
+    del taskbar_icon.update_menu
+    tray._check_icon()
+    assert taskbar_icon.on_taskbar
+    assert "120 Hz" in taskbar_icon.title
+
+
+def test_a_present_icon_is_left_alone(tray, taskbar_icon, monkeypatch):
+    tray._setup(taskbar_icon)
+    monkeypatch.setattr(tray, "_restore_icon", lambda *a, **k: pytest.fail("az ikon a helyen van"))
+    tray._check_icon()
+
+
+def test_unknown_presence_changes_nothing(tray, taskbar_icon, monkeypatch):
+    """Ha a pystray belso felepitese megvaltozik, a program a regi modon mukodik."""
+    import refreshswitcher.tray as tray_module
+
+    tray._setup(taskbar_icon)
+    monkeypatch.setattr(tray_module, "is_on_tray", lambda icon: None)
+    monkeypatch.setattr(
+        tray, "_restore_icon", lambda *a, **k: pytest.fail("nem tudjuk, tehat nem nyulunk hozza")
+    )
+    tray._check_icon()
+
+
+def test_the_guard_does_not_resurrect_a_closed_icon(tray, taskbar_icon):
+    tray._setup(taskbar_icon)
+    tray._on_quit(taskbar_icon)
+    tray._check_icon()
+    assert not taskbar_icon.visible and not taskbar_icon.on_taskbar
+
+
+def test_guard_checks_soon_and_then_ever_less_often(tray, monkeypatch):
+    import refreshswitcher.tray as tray_module
+
+    waits: list[float] = []
+
+    class _Quit:
+        def wait(self, delay):
+            waits.append(delay)
+            return len(waits) > 10
+
+    monkeypatch.setattr(tray, "_quit", _Quit())
+    monkeypatch.setattr(tray, "_check_icon", lambda: None)
+    tray._guard_icon()
+    assert waits[0] == tray_module.ICON_CHECK_FIRST
+    assert waits == sorted(waits)
+    assert waits[-1] == tray_module.ICON_CHECK_MAX
+
+
+def test_switching_works_even_if_the_icon_never_appears(tray, taskbar_icon, monkeypatch):
+    """A frekvenciavaltas a lenyeg; egy ikonhiba miatt nem maradhat el."""
+    started: list[bool] = []
+    monkeypatch.setattr(tray._switcher, "run", lambda: started.append(True))
+    taskbar_icon.errors = 1
+    tray._setup(taskbar_icon)
+    tray._worker.join(5)
+    assert started == [True]
+
+
+# --- kilepes a menun kivul --------------------------------------------------------
+
+
+def test_stop_command_closes_the_icon_like_the_menu_does(tray, taskbar_icon):
+    tray._setup(taskbar_icon)
+    tray.request_quit()
+    assert taskbar_icon.stopped
+    assert not taskbar_icon.on_taskbar, "nem maradhat halott ikon a talcan"
+    assert tray._switcher.stopping
+
+
+def test_quit_request_before_the_icon_exists(tray, monkeypatch):
+    import refreshswitcher.tray as tray_module
+
+    monkeypatch.setattr(tray_module.pystray, "Icon", lambda *a, **k: pytest.fail("mar nem kell ikon"))
+    tray.request_quit()
+    assert tray.run() == 0
+
+
+def test_quit_request_while_the_icon_is_starting(tray, taskbar_icon):
+    tray._quit.set()  # a jelzes az ikon letrejotte es a setup kozott erkezett
+    tray._setup(taskbar_icon)
+    assert taskbar_icon.stopped
+    assert not taskbar_icon.visible
+    assert tray._worker is None, "mar nem kell elinditani a figyelest"
+
+
+def test_restart_delay_does_not_hold_up_quitting(tray, monkeypatch):
+    """Az ikon ujraepitese elotti varakozas kozben is azonnal ki kell tudni lepni."""
+    import threading
+    import time
+
+    import refreshswitcher.tray as tray_module
+
+    class _DeadIcon:
+        visible = False
+
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def run(self, setup=None) -> None:
+            threading.Timer(0.1, tray.request_quit).start()
+
+    monkeypatch.setattr(tray_module.pystray, "Icon", _DeadIcon)
+    monkeypatch.setattr(tray_module, "ICON_RESTART_DELAY", 30.0)
+    started = time.monotonic()
+    assert tray.run() == 0
+    assert time.monotonic() - started < 5
+
+
+def test_session_end_waits_for_the_restore(tray, taskbar_icon, monkeypatch):
+    """A visszateres utan a Windows barmikor leallitja a programot: addigra kesz kell lennie."""
+    import time
+
+    done: list[str] = []
+
+    def _run():
+        while not tray._switcher.stopping:
+            time.sleep(0.01)
+        time.sleep(0.2)  # a modvaltas ideje
+        done.append("visszaallitva")
+
+    monkeypatch.setattr(tray._switcher, "run", _run)
+    tray._setup(taskbar_icon)
+    tray._on_session_end()
+    assert done == ["visszaallitva"]
+    assert taskbar_icon.stopped
+
+
+def test_logoff_messages_reach_the_tray(tray, taskbar_icon):
+    from refreshswitcher import syswake
+
+    tray._setup(taskbar_icon)
+    handlers = taskbar_icon._message_handlers
+    assert handlers[syswake.WM_QUERYENDSESSION](0, 0) == 1, "0 = 'ne allj le': a Windows megoli"
+    handlers[syswake.WM_ENDSESSION](1, 0)
+    assert taskbar_icon.stopped
+
+
+# --- a menubol megnyithato fajlok ---------------------------------------------------
+
+
+def test_files_open_in_notepad_without_an_association(monkeypatch, tmp_path):
+    """Friss Windowson a ``.json`` fajlokhoz nem tartozik program: semmi nem tortent."""
+    import refreshswitcher.tray as tray_module
+
+    def _no_association(path):
+        raise OSError(1155, "nincs hozzarendelt alkalmazas")
+
+    started: list[list[str]] = []
+    monkeypatch.setattr(tray_module.sys, "platform", "win32")
+    monkeypatch.setattr(tray_module.os, "startfile", _no_association, raising=False)
+    monkeypatch.setattr(tray_module.subprocess, "Popen", started.append)
+    tray_module._open_in_explorer(tmp_path / "config.json")
+    assert started == [["notepad.exe", str(tmp_path / "config.json")]]
+
+
+def test_deleted_config_is_recreated_before_opening(tray, monkeypatch):
+    import refreshswitcher.tray as tray_module
+
+    tray._watcher.path.unlink()
+    monkeypatch.setattr(tray_module, "_open_in_explorer", lambda path: None)
+    tray._on_open_config()
+    assert tray._watcher.path.is_file()
